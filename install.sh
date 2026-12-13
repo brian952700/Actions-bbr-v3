@@ -126,6 +126,10 @@ install_quick_command() (
         grep -Fxq '# Managed by brian952700/Actions-bbr-v3' "$tmp" &&
         grep -Fxq '# End of Actions-bbr-v3 installer' "$tmp" &&
         bash -n "$tmp" || { echo '获取或检查脚本失败，保留旧版本。'; return 1; }
+    if [[ -f "$dest" ]] && cmp -s "$tmp" "$dest"; then
+        print_status 32 '成功' '本地命令已是最新版本。'
+        return 0
+    fi
     stage=$(sudo mktemp "$dest.XXXXXX") || return 1
     sudo install -m 755 "$tmp" "$stage" && sudo mv -fT "$stage" "$dest" || return 1
     stage=''
@@ -470,7 +474,14 @@ apply_interfaces() {
 apply_queue() {
     local qdisc="$1" persist=no
     shift
-    if confirm '将配置保存到下次启动？'; then persist=yes; fi
+    local choice
+    read -rp '将配置保存到下次启动？[y/N，0 返回] ' choice || return 1
+    case "$choice" in
+        y|Y) persist=yes ;;
+        n|N|'') ;;
+        0) RETURN_MENU=1; return 0 ;;
+        *) echo '无效选项，未修改配置。'; return 1 ;;
+    esac
     sudo modprobe "sch_$qdisc" 2>/dev/null || :
     apply_profile "${1:-$QUEUE_KEYS}" "$persist" "net.core.default_qdisc=$qdisc" \
         'net.ipv4.tcp_congestion_control=bbr' "${@:2}" || return 1
@@ -769,7 +780,7 @@ get_installed_version() {
     local profile="${1:-any}"
     local versions
 
-    versions=$(dpkg -l 2>/dev/null | awk '/^ii/ && $2 ~ /^linux-image-/ && $2 ~ /brian952700/ {sub(/^linux-image-/, "", $2); print $2}')
+    versions=$(dpkg-query -W -f='${db:Status-Status} ${Package}\n' 'linux-image-*-brian952700-bbrv3*' 2>/dev/null | awk '$1 == "installed" {sub(/^linux-image-/, "", $2); print $2}')
     case "$profile" in
         standard)
             echo "$versions" | grep -E -- '-brian952700-bbrv3$' | sort -V | tail -n 1
@@ -1293,11 +1304,11 @@ print_main_menu() {
                 # 固定中文双列宽度，不依赖当前 locale 的字符计数。
                 case "$left" in
                     1) rows+='           ' ;;
-                    3|11) rows+='       ' ;;
-                    8) rows+='       ' ;;
+                    3|11) rows+='         ' ;;
+                    8) rows+='        ' ;;
                     4) rows+='             ' ;;
                     6) rows+='         ' ;;
-                    13) rows+='          ' ;;
+                    13) rows+='            ' ;;
                 esac
                 printf -v entry '%s%2d.%s %s' "$num" "$right" "$reset" "${labels[right]}"
                 rows+="$entry"
@@ -1312,7 +1323,7 @@ print_main_menu() {
 }
 
 main() {
-    local action qdisc
+    local action qdisc RETURN_MENU=0
     case "${1:-}" in
         status) show_status; return ;;
         update|install) prepare_action curl && install_quick_command; return ;;
@@ -1323,6 +1334,10 @@ main() {
         read_status
         print_main_menu
         read -r action || return 0
+        if [[ -f "$RUNTIME_DIR/experiment" && "$action" =~ ^([4-8]|10|11)$ ]]; then
+            echo '请先在原终端结束实验，或通过选项 12 恢复未完成的实验。'
+            continue
+        fi
         case "$action" in
             0) return 0 ;;
             b) prepare_action curl && install_quick_command ;;
@@ -1338,7 +1353,8 @@ main() {
             3) show_status ;;
             4|5|6|7)
                 case "$action" in 4) qdisc=fq ;; 5) qdisc=fq_codel ;; 6) qdisc=fq_pie ;; 7) qdisc=cake ;; esac
-                prepare_action sysctl ip tc modprobe modinfo && apply_queue "$qdisc" ;;
+                prepare_action sysctl ip tc modprobe modinfo && apply_queue "$qdisc" || return 1
+                [[ "$RETURN_MENU" != 1 ]] || { RETURN_MENU=0; continue; } ;;
             8) prepare_action sysctl awk && apply_apac_tuning ;;
             9) prepare_action && uninstall_kernels ;;
             10) apply_smart_bandwidth_tuning || return 1
