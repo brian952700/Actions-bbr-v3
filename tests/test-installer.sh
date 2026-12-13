@@ -370,6 +370,50 @@ test_offline_menu() (
     expect_failure apply_smart_bandwidth_tuning </dev/null >/dev/null
 )
 
+test_local_command() (
+    setup_fixture
+    local QUICK_COMMAND_PATH="$CASE_DIR/b" INSTALL_SCRIPT_URL=https://example.invalid/install.sh
+    local mode=good
+    curl() {
+        while (( $# )); do
+            if [[ "$1" == -o ]]; then
+                case "$mode" in
+                    good) cp "$ROOT_DIR/install.sh" "$2" ;;
+                    broken) head -n 10 "$ROOT_DIR/install.sh" > "$2" ;;
+                    offline) return 22 ;;
+                esac
+                return 0
+            fi
+            shift
+        done
+        return 1
+    }
+    printf 'exec bash <(curl -fsSL "%s")\n' "$INSTALL_SCRIPT_URL" > "$QUICK_COMMAND_PATH"
+    install_quick_command >/dev/null
+    [[ -x "$QUICK_COMMAND_PATH" ]]
+    for mode in offline broken; do
+        expect_failure install_quick_command >/dev/null
+        cmp "$ROOT_DIR/install.sh" "$QUICK_COMMAND_PATH"
+    done
+    "$QUICK_COMMAND_PATH" status > "$CASE_DIR/status"
+    grep -q '运行内核' "$CASE_DIR/status"
+    printf '0\n' | "$QUICK_COMMAND_PATH" > "$CASE_DIR/menu"
+    grep -q '0. 退出' "$CASE_DIR/menu"
+)
+
+test_no_downgrade() (
+    local PROJECT_REPO=fixture/repo ARCH=x86_64
+    assert_supported_kernel_install_system() { :; }
+    prepare_action() { :; }
+    dpkg-query() { echo 'installed linux-image-7.3.10-brian952700-bbrv3'; }
+    gh_api_get() {
+        echo '[{"tag_name":"x86_64-7.3.4","assets":[{"name":"linux-image-7.3.4-brian952700-bbrv3_1.deb"},{"name":"linux-headers-7.3.4-brian952700-bbrv3_1.deb"}]}]'
+    }
+    download_and_install_release() { fail '不应自动降级'; }
+    install_version 1 standard > "$TEST_DIR/check-version"
+    grep -q '不自动降级' "$TEST_DIR/check-version"
+)
+
 test_uninstall_guards() (
     setup_fixture
     local other='7.2.1-brian952700-bbrv3-max'
@@ -439,6 +483,8 @@ for test_name in \
     test_ipv6_disable_and_restore_own_config \
     test_real_deb_package_metadata \
     test_offline_menu \
+    test_local_command \
+    test_no_downgrade \
     test_uninstall_guards \
     test_profile_rollback \
     test_partial_queue \
