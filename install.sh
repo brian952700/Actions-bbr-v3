@@ -1,42 +1,6 @@
 #!/bin/bash
-
-# 限制脚本仅支持基于 Debian/Ubuntu 的系统
-if ! command -v apt-get &> /dev/null; then
-    echo -e "此脚本仅支持 Debian/Ubuntu 系统，请在支持 apt-get 和 .deb 内核包的系统上运行！"
-    echo -e "Alpine Linux 等非 Debian 系统暂不支持安装本项目内核包。"
-    exit 1
-fi
-
-# 在 root 环境且未安装 sudo 时提供兼容包装，避免命令直接失败
-if ! command -v sudo &> /dev/null; then
-    if [[ "$(id -u)" -eq 0 ]]; then
-        sudo() { "$@"; }
-    else
-        echo -e "缺少依赖：sudo。请先安装 sudo 后重试。"
-        exit 1
-    fi
-fi
-
-# 检查并安装必要的依赖
-REQUIRED_CMDS=("curl" "wget" "dpkg" "awk" "sed" "sysctl" "jq")
-for cmd in "${REQUIRED_CMDS[@]}"; do
-    if ! command -v $cmd &> /dev/null; then
-        echo -e "缺少依赖：$cmd，正在安装..."
-        sudo apt-get update && sudo apt-get install -y $cmd > /dev/null 2>&1
-    fi
-done
-
-# 检测系统架构
+# Managed by brian952700/Actions-bbr-v3
 ARCH=$(uname -m)
-if [[ "$ARCH" != "aarch64" && "$ARCH" != "x86_64" ]]; then
-    echo -e "此脚本仅支持 ARM64 和 x86_64。当前架构：$ARCH"
-    exit 1
-fi
-
-# 获取当前 BBR 状态
-CURRENT_ALGO=$(sysctl net.ipv4.tcp_congestion_control | awk '{print $3}')
-CURRENT_QDISC=$(sysctl net.core.default_qdisc | awk '{print $3}')
-
 # sysctl 配置文件路径
 SYSCTL_CONF="/etc/sysctl.d/99-brian952700.conf"
 # 模块自动加载配置文件路径
@@ -57,19 +21,14 @@ INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/${PROJECT_REPO}/main/insta
 QUICK_COMMAND_PATH="/usr/local/bin/b"
 # 可选：提升 GitHub API 限额（支持 GITHUB_TOKEN / GH_TOKEN）
 GITHUB_API_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
-SPEEDTEST_BIN="speedtest"
-OOKLA_SPEEDTEST_VERSION="1.2.0"
 
 gh_api_get() {
-    local url="$1"
-    if [[ -n "$GITHUB_API_TOKEN" ]]; then
-        curl -fsSL \
-            -H "Authorization: Bearer $GITHUB_API_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "$url"
-    else
-        curl -fsSL "$url"
+    local auth=()
+    if [[ -n "${GITHUB_API_TOKEN:-}" ]]; then
+        auth=(-H "Authorization: Bearer $GITHUB_API_TOKEN")
     fi
+    curl -q -fsSL --proto '=https' --connect-timeout 6 --max-time 25 --retry 1 \
+        "${auth[@]}" -H 'Accept: application/vnd.github+json' "$1"
 }
 
 MENU_HAS_TTY=0
@@ -115,23 +74,63 @@ check_release_api_response() {
     fi
 }
 
-install_quick_command() {
-    if [[ "${BBRV3_SKIP_QUICK_COMMAND:-0}" == "1" ]]; then
-        return 0
-    fi
+confirm() {
+    local answer
+    printf '%s [y/N] ' "$1"
+    read -r answer && [[ "$answer" == [yY] ]]
+}
 
-    if sudo tee "$QUICK_COMMAND_PATH" > /dev/null <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-export BBRV3_SKIP_QUICK_COMMAND=1
-exec bash <(curl -fsSL "$INSTALL_SCRIPT_URL")
-EOF
-    then
-        sudo chmod 755 "$QUICK_COMMAND_PATH"
-    else
-        echo -e "提示：快捷命令 b 安装失败，不影响当前脚本运行。"
+prepare_action() {
+    local cmd pkg missing=()
+    if ! command -v apt-get >/dev/null || [[ "$ARCH" != x86_64 && "$ARCH" != aarch64 ]]; then
+        echo '仅支持 Debian/Ubuntu x86_64 或 ARM64。'
+        return 1
+    fi
+    if (( EUID == 0 )); then
+        sudo() { "$@"; }
+    elif ! command -v sudo >/dev/null; then
+        echo '此操作需要 root 或 sudo 权限。'
+        return 1
+    fi
+    for cmd in "$@"; do
+        command -v "$cmd" >/dev/null && continue
+        case "$cmd" in
+            sysctl) pkg=procps ;;
+            ip|tc) pkg=iproute2 ;;
+            modprobe|modinfo|lsmod) pkg=kmod ;;
+            awk) pkg=mawk ;;
+            *) pkg="$cmd" ;;
+        esac
+        [[ " ${missing[*]} " == *" $pkg "* ]] || missing+=("$pkg")
+    done
+    if (( ${#missing[@]} )); then
+        confirm "安装所需依赖 ${missing[*]}？" || return 1
+        sudo apt-get update && sudo apt-get install -y "${missing[@]}" || return 1
+        for cmd in "$@"; do command -v "$cmd" >/dev/null || return 1; done
     fi
 }
+
+# 下载完成并检查后才替换旧版本。保留不属于本项目的同名命令。
+install_quick_command() (
+    local tmp dest="$QUICK_COMMAND_PATH" stage=''
+    if [[ -L "$dest" ]] || { [[ -e "$dest" ]] &&
+        ! grep -Fxq '# Managed by brian952700/Actions-bbr-v3' "$dest" &&
+        ! grep -Fxq "exec bash <(curl -fsSL \"$INSTALL_SCRIPT_URL\")" "$dest"; }; then
+        echo "已有其他命令 $dest，已保留。"
+        return 1
+    fi
+    tmp=$(mktemp) || return 1
+    trap 'rm -f "$tmp"; if [[ -n "$stage" ]]; then sudo rm -f "$stage"; fi' EXIT
+    curl -q -fsSL --proto '=https' --connect-timeout 6 --max-time 45 --retry 1 \
+        -o "$tmp" "$INSTALL_SCRIPT_URL" &&
+        grep -Fxq '# Managed by brian952700/Actions-bbr-v3' "$tmp" &&
+        grep -Fxq '# End of Actions-bbr-v3 installer' "$tmp" &&
+        bash -n "$tmp" || { echo '获取或检查脚本失败，保留旧版本。'; return 1; }
+    stage=$(sudo mktemp "$dest.XXXXXX") || return 1
+    sudo install -m 755 "$tmp" "$stage" && sudo mv -fT "$stage" "$dest" || return 1
+    stage=''
+    print_status 32 '成功' '本地命令已更新。运行 b 打开菜单，b status 查看状态，b update 更新脚本。'
+)
 
 version_ge() {
     local current="$1"
@@ -244,7 +243,7 @@ restore_ipv6() {
         printf '%s\n' "${value:-$default_value}" | sudo tee "$switch_file" >/dev/null || return 1
     done
     # 在原有运行态上重载持久规则，不删除管理员的其他配置。
-    sudo sysctl --system >/dev/null 2>&1 || true
+    sudo sysctl --system --pattern '^net[.]ipv6[.]conf[.].*[.]disable_ipv6
     sudo rm -f "$IPV6_STATE_FILE" || return 1
     for switch_file in "$IPV6_PROC_DIR"/*/disable_ipv6; do
         [[ -f "$switch_file" ]] || continue
@@ -317,73 +316,262 @@ assert_supported_kernel_install_system() {
     fi
 }
 
-# 函数：清理 sysctl.d 中的旧配置
-clean_sysctl_conf() {
-    sudo touch "$SYSCTL_CONF"
-    sudo sed -i '/net.core.default_qdisc/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.ipv4.tcp_congestion_control/d' "$SYSCTL_CONF"
+ >/dev/null || {
+        echo 'IPv6 持久规则重载失败，保留原始快照供重试。'
+        return 1
+    }
+    sudo rm -f "$IPV6_STATE_FILE" || return 1
+    for switch_file in "$IPV6_PROC_DIR"/*/disable_ipv6; do
+        [[ -f "$switch_file" ]] || continue
+        if [[ "$(cat "$switch_file")" == 1 ]]; then
+            iface="${switch_file%/disable_ipv6}"
+            disabled="$disabled ${iface##*/}"
+        fi
+    done
+    echo -e "已撤回本脚本的 IPv6 禁用，恢复禁用前设置并重新加载系统规则。"
+    [[ -z "$disabled" ]] || echo -e "以下开关仍禁用 IPv6（原有设置或其他持久规则）：$disabled"
+    echo -e "地址和默认路由可能需要网络服务重新配置或重启后恢复。"
 }
 
-# 函数：清理智能带宽优化配置
-clean_smart_tuning_conf() {
-    sudo touch "$SYSCTL_CONF"
-    sudo sed -i '/net.core.rmem_max/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.core.wmem_max/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.core.optmem_max/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.core.netdev_max_backlog/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.core.somaxconn/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.ipv4.tcp_wmem/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.ipv4.tcp_rmem/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.ipv4.tcp_limit_output_bytes/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.ipv4.tcp_slow_start_after_idle/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.ipv4.tcp_notsent_lowat/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.ipv4.tcp_autocorking/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.ipv4.tcp_no_metrics_save/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.ipv4.tcp_mtu_probing/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.ipv4.tcp_fastopen/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.ipv4.tcp_window_scaling/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.ipv4.tcp_moderate_rcvbuf/d' "$SYSCTL_CONF"
-    sudo sed -i '/net.ipv4.tcp_ecn/d' "$SYSCTL_CONF"
+debian_version_from_codename() {
+    case "${1:-}" in
+        bookworm) echo "12" ;;
+        trixie) echo "13" ;;
+        forky) echo "14" ;;
+        sid|unstable) echo "999" ;;
+        *) return 1 ;;
+    esac
 }
 
-# 函数：清理亚太线路调优配置
-clean_apac_tuning_conf() {
-    clean_smart_tuning_conf
-}
+# 函数：限制旧系统安装 7.x 主线内核，避免启动失败或 kernel panic
+assert_supported_kernel_install_system() {
+    local os_id=""
+    local os_version=""
+    local os_codename=""
+    local os_name=""
+    local min_version=""
+    local distro_name=""
 
-# 函数：应用亚太机器 TCP 调优
-apply_apac_tuning() {
-    echo -e "正在应用亚太机器 TCP 调优..."
-
-    if sudo sysctl -w net.ipv4.tcp_wmem="4096 16384 12582912" > /dev/null \
-        && sudo sysctl -w net.ipv4.tcp_rmem="4096 131072 33554432" > /dev/null \
-        && sudo sysctl -w net.ipv4.tcp_limit_output_bytes="4194304" > /dev/null \
-        && sudo sysctl -w net.ipv4.tcp_slow_start_after_idle="0" > /dev/null; then
-        echo -e "亚太机器 TCP 调优已立即生效"
-    else
-        echo -e "亚太机器 TCP 调优应用失败，请检查当前内核是否支持这些 sysctl 项。"
+    if [[ ! -r /etc/os-release ]]; then
+        echo -e "无法识别当前系统版本，已拒绝安装 7.x 主线内核。"
+        echo -e "最低支持：Ubuntu 24.04+ / Debian 12+；推荐系统：Ubuntu 24.04+ / Debian 12。"
         return 1
     fi
 
-    clean_apac_tuning_conf
-    {
-        echo "net.ipv4.tcp_wmem = 4096 16384 12582912"
-        echo "net.ipv4.tcp_rmem = 4096 131072 33554432"
-        echo "net.ipv4.tcp_limit_output_bytes = 4194304"
-        echo "net.ipv4.tcp_slow_start_after_idle = 0"
-    } | sudo tee -a "$SYSCTL_CONF" > /dev/null
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    os_id="${ID:-}"
+    os_version="${VERSION_ID:-}"
+    os_codename="${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}"
+    os_name="${PRETTY_NAME:-${NAME:-未知系统}}"
 
-    echo -e "亚太机器 TCP 调优已永久写入：$SYSCTL_CONF"
-    echo -e "  tcp_wmem:                 $(sysctl -n net.ipv4.tcp_wmem)"
-    echo -e "  tcp_rmem:                 $(sysctl -n net.ipv4.tcp_rmem)"
-    echo -e "  tcp_limit_output_bytes:   $(sysctl -n net.ipv4.tcp_limit_output_bytes)"
-    echo -e "  tcp_slow_start_after_idle: $(sysctl -n net.ipv4.tcp_slow_start_after_idle)"
+    case "$os_id" in
+        ubuntu)
+            min_version="24.04"
+            distro_name="Ubuntu"
+            ;;
+        debian)
+            min_version="12"
+            distro_name="Debian"
+            if [[ -z "$os_version" ]]; then
+                os_version="$(debian_version_from_codename "$os_codename" || true)"
+            fi
+            ;;
+        *)
+            echo -e "当前系统为 $os_name，不在 7.x 主线内核安装白名单内。"
+            echo -e "最低支持：Ubuntu 24.04+ / Debian 12+；推荐系统：Ubuntu 24.04+ / Debian 12。旧系统/衍生系统可能因用户态、initramfs 或引导链路过旧导致 kernel panic。"
+            return 1
+            ;;
+    esac
+
+    if [[ -z "$os_version" ]] || ! version_ge "$os_version" "$min_version"; then
+        echo -e "当前系统版本过旧：$os_name。已拒绝安装 7.x 主线内核。"
+        echo -e "最低要求：${distro_name} ${min_version}+。推荐使用 Ubuntu 24.04+ 或 Debian 12+。请先升级系统，再重新运行安装脚本。"
+        echo -e "你仍可使用本脚本的状态检查、网络调优、清空优化或卸载功能。"
+        return 1
+    fi
 }
 
-# 函数：判断是否为正数
-is_positive_number() {
-    awk -v value="$1" 'BEGIN { exit !(value > 0) }'
+
+
+# 每个配置组只维护一份键名。保留用户添加的注释和其他键。
+QUEUE_KEYS='net.core.default_qdisc net.ipv4.tcp_congestion_control'
+TCP_KEYS='net.core.rmem_max net.core.wmem_max net.core.optmem_max net.core.netdev_max_backlog net.core.somaxconn
+net.ipv4.tcp_wmem net.ipv4.tcp_rmem net.ipv4.tcp_limit_output_bytes net.ipv4.tcp_slow_start_after_idle
+net.ipv4.tcp_notsent_lowat net.ipv4.tcp_autocorking net.ipv4.tcp_no_metrics_save net.ipv4.tcp_mtu_probing
+net.ipv4.tcp_fastopen net.ipv4.tcp_window_scaling net.ipv4.tcp_moderate_rcvbuf net.ipv4.tcp_ecn'
+RUNTIME_DIR=/run/brian952700-bbr
+
+atomic_write() (
+    local file="$1" tmp
+    [[ ! -L "$file" ]] || { echo "拒绝替换符号链接 $file" >&2; return 1; }
+    tmp=$(sudo mktemp "$file.XXXXXX") || return 1
+    trap 'sudo rm -f "$tmp"' EXIT
+    sudo tee "$tmp" >/dev/null || return 1
+    if sudo test -f "$file"; then
+        sudo chown --reference="$file" "$tmp" && sudo chmod --reference="$file" "$tmp" || return 1
+    else
+        sudo chmod 644 "$tmp" || return 1
+    fi
+    sudo mv -fT "$tmp" "$file"
+)
+
+merge_config() {
+    local keys="$1" existing="$2"
+    shift 2
+    awk -v keys="$keys" '
+        BEGIN {n=split(keys, k, /[[:space:]]+/); for(i=1;i<=n;i++) drop[k[i]]=1}
+        {key=$0; sub(/=.*/, "", key); gsub(/^[ \t]+|[ \t]+$/, "", key)}
+        !(key in drop) && NF {print}
+    ' <<< "$existing" || return 1
+    if (( $# )); then printf '%s\n' "$@"; fi
 }
+
+read_settings() {
+    local key value
+    for key in "$@"; do
+        key=${key%%=*}
+        value=$(sysctl -n "$key") || return 1
+        printf '%s=%s\n' "$key" "$value"
+    done
+}
+
+write_settings() {
+    local entry key value actual failed=0
+    for entry in "$@"; do
+        [[ -n "$entry" ]] || continue
+        key=${entry%%=*}
+        value=${entry#*=}
+        if ! sudo sysctl -w "$entry" >/dev/null || ! actual=$(sysctl -n "$key") ||
+            [[ "${actual//$'\t'/ }" != "${value//$'\t'/ }" ]]; then
+            echo "无法应用或验证 $key" >&2
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
+# 记录本次开机时首次调优前的值。后续切换档位保留初始值。
+save_initial_settings() {
+    local file="$RUNTIME_DIR/original" prior='' combined
+    sudo install -d -m 755 "$RUNTIME_DIR" || return 1
+    if [[ -f "$file" ]]; then prior=$(sudo cat "$file") || return 1; fi
+    combined=$(printf '%s\n' "$prior" "$1" | awk -F= 'NF>1 && !seen[$1]++') || return 1
+    atomic_write "$file" <<< "$combined"
+}
+
+# 仅变更本组参数。切换档位时，恢复上一次额外修改的运行值。
+apply_profile() {
+    local keys="$1" persist="$2" previous='' updated snapshot entry key
+    local changes=() revert=()
+    shift 2
+    changes=("$@")
+    if [[ -f "$RUNTIME_DIR/original" ]]; then
+        while IFS= read -r entry; do
+            key=${entry%%=*}
+            [[ -n "$key" && " ${keys//$'\n'/ } " == *" $key "* ]] || continue
+            [[ " $* " == *" $key="* ]] || changes+=("$entry")
+        done < "$RUNTIME_DIR/original"
+    fi
+    if [[ "$persist" == yes ]]; then
+        if [[ -f "$SYSCTL_CONF" ]]; then previous=$(sudo cat "$SYSCTL_CONF") || return 1; fi
+        updated=$(merge_config "$keys" "$previous" "$@") || return 1
+    fi
+    if (( ${#changes[@]} )); then
+        snapshot=$(read_settings "${changes[@]}") || return 1
+        mapfile -t revert <<< "$snapshot"
+        save_initial_settings "$snapshot" || return 1
+    fi
+    if ! write_settings "${changes[@]}" ||
+        { [[ "$persist" == yes ]] && ! atomic_write "$SYSCTL_CONF" <<< "$updated"; }; then
+        print_status 31 '失败' '应用或保存未完成，正在恢复原值。'
+        write_settings "${revert[@]}" || echo "部分参数恢复失败，请核对 $RUNTIME_DIR/original。"
+        return 1
+    fi
+    if [[ "$persist" == yes ]]; then
+        print_status 32 '成功' "已保存到 $SYSCTL_CONF"
+    else
+        print_status 32 '成功' '已临时应用，未修改持久配置。'
+    fi
+}
+
+get_default_route_interfaces() {
+    command -v ip >/dev/null || return 0
+    { ip -o route show default 2>/dev/null || :
+      ip -o -6 route show default 2>/dev/null || :; } |
+        awk '{for (i=1;i<NF;i++) if ($i=="dev" && !seen[$(i+1)]++) print $(i+1)}'
+}
+
+root_queue() {
+    tc qdisc show dev "$1" 2>/dev/null | awk '$1=="qdisc" && $4=="root" {print $2, $3; exit}'
+}
+
+apply_interfaces() {
+    local target="$1" iface root found=0 failed=0
+    while IFS= read -r iface; do
+        [[ -n "$iface" ]] || continue
+        found=1
+        root=$(root_queue "$iface")
+        if [[ "${root%% *}" == "$target" ]]; then
+            echo "$iface 已使用 $target。"
+            continue
+        fi
+        case "$root" in
+            'fq 0:'|'fq_codel 0:'|'fq_pie 0:'|'pfifo_fast 0:') ;;
+            'mq '*|'noqueue '*|'')
+                echo "$iface 保留现有队列（${root:-无法检测}），仅设置系统默认值。"
+                failed=1; continue ;;
+            *)
+                if ! confirm "$iface 当前为 $root，替换会丢失自定义参数。继续？"; then
+                    failed=1; continue
+                fi ;;
+        esac
+        if sudo tc qdisc replace dev "$iface" root "$target" &&
+            [[ "$(root_queue "$iface")" == "$target "* ]]; then
+            echo "$iface 已切换到 $target。"
+        else
+            echo "$iface 队列切换或验证失败。"
+            failed=1
+        fi
+    done < <(get_default_route_interfaces)
+    if (( !found || failed )); then
+        print_status 33 '注意' '系统默认值已修改，部分或全部出口队列未能确认生效。'
+        return 1
+    fi
+}
+
+apply_queue() {
+    local qdisc="$1" persist=no
+    shift
+    if confirm '将配置保存到下次启动？'; then persist=yes; fi
+    sudo modprobe "sch_$qdisc" 2>/dev/null || :
+    apply_profile "${1:-$QUEUE_KEYS}" "$persist" "net.core.default_qdisc=$qdisc" \
+        'net.ipv4.tcp_congestion_control=bbr' "${@:2}" || return 1
+    if [[ "$persist" == yes ]]; then
+        if [[ -d "/sys/module/sch_$qdisc" ]] && modinfo -F filename "sch_$qdisc" 2>/dev/null | grep -q '\.ko'; then
+            atomic_write "$MODULES_CONF" <<< "sch_$qdisc" || {
+                echo '开机模块保存失败，请复核重启后的队列。'; return 1; }
+        else
+            sudo rm -f "$MODULES_CONF" || return 1
+        fi
+    fi
+    apply_interfaces "$qdisc"
+}
+
+apply_apac_tuning() {
+    confirm '应用并保存亚太 TCP 参数，替换已有调优档位？' || return 0
+    apply_profile "$TCP_KEYS" yes \
+        'net.ipv4.tcp_wmem=4096 16384 12582912' 'net.ipv4.tcp_rmem=4096 131072 33554432' \
+        net.ipv4.tcp_limit_output_bytes=4194304 net.ipv4.tcp_slow_start_after_idle=0
+}
+
+clear_network_optimizations() {
+    confirm '清空本脚本的调优配置并恢复本次开机已记录的参数？' || return 0
+    apply_profile "$QUEUE_KEYS $TCP_KEYS" yes || return 1
+    sudo rm -f "$MODULES_CONF" "$RUNTIME_DIR/original" || return 1
+    echo '调优配置已清空。网卡队列和没有快照的旧参数可能需重启才能恢复。'
+}
+
 
 # 函数：按内存容量限制智能优化 buffer，单位：MB
 get_tcp_buffer_cap_mb() {
@@ -410,7 +598,7 @@ calculate_smart_buffer_mb() {
 
     bandwidth="${bandwidth%.*}"
     if ! [[ "$bandwidth" =~ ^[0-9]+$ ]] || (( bandwidth <= 0 )); then
-        bandwidth=1000
+        bandwidth=1
     fi
 
     if [[ "$region" == "overseas" ]]; then
@@ -443,581 +631,143 @@ calculate_smart_buffer_mb() {
     echo "$buffer_mb"
 }
 
-# 函数：获取 Ookla 官方 speedtest 下载地址
-get_ookla_speedtest_download_url() {
-    local cpu_arch
-    cpu_arch=$(uname -m)
-    case "$cpu_arch" in
-        x86_64)
-            echo "https://install.speedtest.net/app/cli/ookla-speedtest-${OOKLA_SPEEDTEST_VERSION}-linux-x86_64.tgz"
-            ;;
-        aarch64)
-            echo "https://install.speedtest.net/app/cli/ookla-speedtest-${OOKLA_SPEEDTEST_VERSION}-linux-aarch64.tgz"
-            ;;
-        *)
-            echo -e "当前架构 $cpu_arch 暂无内置 Ookla speedtest 下载地址。" >&2
-            return 1
-            ;;
-    esac
-}
 
-# 函数：检测当前 speedtest 是否为 Ookla 官方 CLI
-is_ookla_speedtest() {
-    local bin_path="${1:-}"
-    [[ -n "$bin_path" ]] || return 1
-    "$bin_path" --version 2>&1 | grep -q "Speedtest by Ookla ${OOKLA_SPEEDTEST_VERSION}"
-}
-
-# 函数：移除 speedtest-cli，避免误用 Python 版导致输出解析失败
-remove_speedtest_cli() {
-    local speedtest_path=""
-    local version_output=""
-
-    speedtest_path=$(command -v speedtest 2>/dev/null || true)
-    if [[ -n "$speedtest_path" ]] && ! is_ookla_speedtest "$speedtest_path"; then
-        version_output=$($speedtest_path --version 2>&1 || true)
-        if echo "$version_output" | grep -qi "speedtest-cli\|python" || dpkg -S "$speedtest_path" 2>/dev/null | grep -q '^speedtest-cli:'; then
-            echo -e "检测到非 Ookla 官方 speedtest，正在移除 speedtest-cli..."
-            sudo apt-get remove --purge -y speedtest-cli > /dev/null 2>&1 || true
-        fi
-
-        if [[ "$speedtest_path" != "/usr/local/bin/speedtest" ]]; then
-            sudo rm -f "$speedtest_path" 2>/dev/null || true
-        fi
-    fi
-
-    if dpkg -l speedtest-cli 2>/dev/null | awk 'NR>5 && $1 ~ /^ii/ {found=1} END {exit !found}'; then
-        echo -e "检测到 speedtest-cli 软件包，正在移除..."
-        sudo apt-get remove --purge -y speedtest-cli > /dev/null 2>&1 || true
-    fi
-
-    hash -r 2>/dev/null || true
-}
-
-# 函数：安装指定版本 Ookla 官方 speedtest
-install_ookla_speedtest() {
-    local download_url
-
-    download_url=$(get_ookla_speedtest_download_url) || return 1
-
-    echo -e "正在安装 Ookla speedtest ${OOKLA_SPEEDTEST_VERSION}..."
-    (
-        cd /tmp || exit 1
-        rm -rf speedtest speedtest.tgz speedtest.5 speedtest.md
-        wget -q "$download_url" -O speedtest.tgz
-        tar -xzf speedtest.tgz
-        sudo mv speedtest /usr/local/bin/speedtest
-        sudo chmod +x /usr/local/bin/speedtest
-        rm -f speedtest.tgz speedtest.5 speedtest.md
-    ) || return 1
-
-    SPEEDTEST_BIN="/usr/local/bin/speedtest"
-    hash -r 2>/dev/null || true
-
-    if ! is_ookla_speedtest "$SPEEDTEST_BIN"; then
-        echo -e "Ookla speedtest 安装后校验失败。"
-        return 1
-    fi
-}
-
-# 函数：确保 Ookla 官方 speedtest 可用
-ensure_ookla_speedtest() {
-    remove_speedtest_cli
-
-    if command -v speedtest > /dev/null 2>&1; then
-        SPEEDTEST_BIN=$(command -v speedtest)
-        if is_ookla_speedtest "$SPEEDTEST_BIN"; then
-            return 0
-        fi
-    fi
-
-    if command -v speedtest > /dev/null 2>&1; then
-        SPEEDTEST_BIN=$(command -v speedtest)
-        if is_ookla_speedtest "$SPEEDTEST_BIN"; then
-            return 0
-        fi
-    fi
-
-    install_ookla_speedtest
-}
-
-# 函数：执行一次 Speedtest 测速并解析带宽
-run_speedtest_once() {
-    local servers_list
-    local speedtest_output=""
-    local attempt=0
-
-    servers_list=$("$SPEEDTEST_BIN" --accept-license --accept-gdpr --servers 2>/dev/null | sed -nE 's/^[[:space:]]*([0-9]+).*/\1/p' | head -n 10)
-    if [[ -z "$servers_list" ]]; then
-        servers_list="auto"
-    fi
-
-    for server_id in $servers_list; do
-        attempt=$((attempt + 1))
-        if (( attempt > 5 )); then
-            break
-        fi
-
-        if [[ "$server_id" == "auto" ]]; then
-            speedtest_output=$("$SPEEDTEST_BIN" --accept-license --accept-gdpr 2>&1)
-        else
-            speedtest_output=$("$SPEEDTEST_BIN" --accept-license --accept-gdpr --server-id="$server_id" 2>&1)
-        fi
-
-        SPEEDTEST_DOWNLOAD=$(echo "$speedtest_output" | sed -nE 's/.*[Dd]ownload:[[:space:]]*([0-9]+(\.[0-9]+)?).*/\1/p' | head -n1)
-        SPEEDTEST_UPLOAD=$(echo "$speedtest_output" | sed -nE 's/.*[Uu]pload:[[:space:]]*([0-9]+(\.[0-9]+)?).*/\1/p' | head -n1)
-
-        if is_positive_number "$SPEEDTEST_UPLOAD" && ! echo "$speedtest_output" | grep -qi "FAILED\|error"; then
-            return 0
-        fi
-
-        SPEEDTEST_DOWNLOAD=""
-        SPEEDTEST_UPLOAD=""
-    done
-
-    return 1
-}
-
-# 函数：运行 Ookla Speedtest 并解析 Download/Upload，不展示测速节点延迟
-run_speedtest_measurement() {
-    SPEEDTEST_DOWNLOAD=""
-    SPEEDTEST_UPLOAD=""
-
-    ensure_ookla_speedtest || return 1
-
-    echo -e "正在运行 Ookla Speedtest 测速，请稍候..."
-    echo -e "测速只用于估算带宽；测速节点延迟不会显示，也不会用于 RTT 计算。"
-
-    if ! run_speedtest_once; then
-        echo -e "Speedtest 输出解析失败，正在清理 speedtest-cli 并重装 Ookla 官方版本后重试..."
-        remove_speedtest_cli
-        install_ookla_speedtest || return 1
-        run_speedtest_once || true
-    fi
-
-    if is_positive_number "$SPEEDTEST_UPLOAD"; then
-        echo -e "  Download: ${SPEEDTEST_DOWNLOAD:-0} Mbit/s"
-        echo -e "  Upload:   ${SPEEDTEST_UPLOAD} Mbit/s"
-        return 0
-    fi
-
-    echo -e "Speedtest 输出解析失败，将改为手动输入带宽。"
-    return 1
-}
-
-# 函数：读取正数输入
-read_positive_value() {
-    local prompt="$1"
-    local default_value="$2"
-    local value=""
-
-    while true; do
-        echo -n -e "$prompt" >&2
-        read -r value
-        value="${value:-$default_value}"
-        if is_positive_number "$value"; then
-            echo "$value"
-            return 0
-        fi
-        echo -e "请输入有效的正数。" >&2
-    done
-}
-
-# 函数：读取必填正数输入
-read_required_positive_value() {
-    local prompt="$1"
-    local value=""
-
-    while true; do
-        echo -n -e "$prompt" >&2
-        read -r value
-        if is_positive_number "$value"; then
-            echo "$value"
-            return 0
-        fi
-        echo -e "请输入有效的正数，不能留空。" >&2
-    done
-}
-
-# 函数：选择地区/RTT 模式
-select_tuning_rtt() {
-    local choice=""
-    local buffer_choice=""
-
-    while true; do
-        print_section '选择缓冲区档位与 RTT'
-        echo -e " 1. 亚太档位（通常 RTT < 100ms）"
-        echo -e " 2. 美欧档位（通常 RTT 150-300ms）"
-        echo -e " 3. 手动 RTT + 手动档位"
-        echo -n -e "请选择 (1-3): "
-        read -r choice
-
-        case "$choice" in
-            1)
-                SMART_REGION="亚太"
-                SMART_REGION_CODE="asia"
-                SMART_RTT_MS=$(read_required_positive_value "请输入真实链接延迟(ms，v2rayN 测出来的即可): ")
-                return 0
-                ;;
-            2)
-                SMART_REGION="美欧"
-                SMART_REGION_CODE="overseas"
-                SMART_RTT_MS=$(read_required_positive_value "请输入真实链接延迟(ms，v2rayN 测出来的即可): ")
-                return 0
-                ;;
-            3)
-                SMART_RTT_MS=$(read_required_positive_value "请输入真实链接延迟(ms，v2rayN 测出来的即可): ")
-                while true; do
-                    print_section '选择缓冲区档位'
-                    echo -e " 1. 亚太档位"
-                    echo -e " 2. 美欧档位"
-                    echo -n -e "请选择 (1-2): "
-                    read -r buffer_choice
-                    case "$buffer_choice" in
-                        1)
-                            SMART_REGION="手动 RTT / 亚太档"
-                            SMART_REGION_CODE="asia"
-                            return 0
-                            ;;
-                        2)
-                            SMART_REGION="手动 RTT / 美欧档"
-                            SMART_REGION_CODE="overseas"
-                            return 0
-                            ;;
-                        *)
-                            echo -e "请输入 1 或 2 选择 buffer 档位。"
-                            ;;
-                    esac
-                done
-                ;;
-            *)
-                echo -e "请输入 1、2 或 3 选择线路模式。"
-                ;;
+# 固定 1.2.0 的 SHA-256，来源见 NixOS/nixpkgs 的 ookla-speedtest 包。
+measure_upload() (
+    local bin tmp='' digest result
+    bin=$(command -v speedtest || :)
+    if [[ -z "$bin" ]] || ! "$bin" --version 2>&1 | grep -q 'Speedtest by Ookla'; then
+        case "$ARCH" in
+            x86_64) digest=5690596c54ff9bed63fa3732f818a05dbc2db19ad36ed68f21ca5f64d5cfeeb7 ;;
+            aarch64) digest=3953d231da3783e2bf8904b6dd72767c5c6e533e163d3742fd0437affa431bd3 ;;
+            *) return 1 ;;
         esac
-    done
-}
+        tmp=$(mktemp -d) || return 1
+        trap 'rm -rf "$tmp"' EXIT
+        curl -q -fsSL --proto '=https' --connect-timeout 6 --max-time 45 \
+            -o "$tmp/cli.tgz" "https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-$ARCH.tgz" &&
+            printf '%s  %s\n' "$digest" "$tmp/cli.tgz" | sha256sum -c --status &&
+            tar -xOf "$tmp/cli.tgz" --wildcards --no-anchored speedtest > "$tmp/speedtest" &&
+            chmod 700 "$tmp/speedtest" || return 1
+        bin="$tmp/speedtest"
+    fi
+    result=$(timeout 90 "$bin" --accept-license --accept-gdpr --format=json) || return 1
+    jq -er '.upload.bandwidth | select(type=="number" and .>0) | . * 8 / 1000000' <<< "$result"
+)
 
-# 函数：应用 BBR v3 智能带宽优化
 apply_smart_bandwidth_tuning() {
-    local upload_mbps=""
-    local download_mbps=""
-    local cap_mb=""
-    local buffer_mb=""
-    local buffer_bytes=""
-    local output_bytes="4194304"
-    local smart_algo="bbr"
-    local smart_qdisc="fq"
+    local choice upload='' region cap mb bytes
+    print_section '智能带宽优化'
+    printf '%s\n' '1. 自动测速（消耗流量，使用 Ookla 服务）' '2. 手动输入上传带宽' '0. 返回'
+    read -rp '请选择 [0-2]：' choice || return 1
+    case "$choice" in
+        1)
+            confirm '同意 Ookla 许可和隐私条款并开始测速？' || return 0
+            prepare_action curl jq || return 1
+            echo '正在测速，最多等待 90 秒...'
+            upload=$(measure_upload) || { echo '测速失败，请手动输入。'; upload=''; } ;;
+        2) ;;
+        0) RETURN_MENU=1; return 0 ;;
+        *) echo '无效选项。'; return 1 ;;
+    esac
+    if [[ -z "$upload" ]]; then
+        read -rp '上传带宽（Mbit/s，0 返回）：' upload || return 1
+    fi
+    [[ "$upload" != 0 ]] || { RETURN_MENU=1; return 0; }
+    if [[ ! "$upload" =~ ^(0|[1-9][0-9]{0,7})(\.[0-9]+)?$ || ! "$upload" =~ [1-9] ]]; then
+        echo '请输入有效正数。'; return 1
+    fi
+    read -rp '线路 [1 亚太 / 2 美欧 / 0 返回]：' choice || return 1
+    case "$choice" in
+        1) region=asia ;;
+        2) region=overseas ;;
+        0) RETURN_MENU=1; return 0 ;;
+        *) echo '无效选项。'; return 1 ;;
+    esac
+    cap=$(get_tcp_buffer_cap_mb)
+    mb=$(calculate_smart_buffer_mb "$upload" "$region" "$cap")
+    bytes=$((mb*1024*1024))
+    printf '上传 %s Mbit/s，推荐缓冲区 %s MiB，内存保护上限 %s MiB。\n' "$upload" "$mb" "$cap"
+    confirm '应用 BBR + FQ 并替换已有调优档位？' || return 0
+    prepare_action sysctl ip tc modprobe modinfo || return 1
+    apply_queue fq "$QUEUE_KEYS $TCP_KEYS" "net.core.rmem_max=$bytes" "net.core.wmem_max=$bytes" \
+        "net.ipv4.tcp_wmem=4096 65536 $bytes" "net.ipv4.tcp_rmem=4096 87380 $bytes" \
+        net.ipv4.tcp_limit_output_bytes=4194304 net.ipv4.tcp_slow_start_after_idle=0
+}
 
-    echo -e "正在准备 BBR v3 智能带宽优化..."
-    load_qdisc_module "$smart_qdisc"
-
-    if sudo sysctl -w net.core.default_qdisc="$smart_qdisc" > /dev/null \
-        && sudo sysctl -w net.ipv4.tcp_congestion_control="$smart_algo" > /dev/null; then
-        echo -e "已启用 BBR + FQ"
-    else
-        echo -e "BBR + FQ 启用失败，请确认当前内核支持 BBR 和 fq。"
+restore_experiment() {
+    local file="$RUNTIME_DIR/experiment" entry iface failed=0
+    [[ -f "$file" ]] || return 0
+    while IFS= read -r entry; do
+        case "$entry" in
+            link:*)
+                iface=${entry%=*}
+                sudo ip link set dev "${iface#link:}" txqueuelen "${entry#*=}" || failed=1 ;;
+            net.*=*) write_settings "$entry" || failed=1 ;;
+            *) failed=1 ;;
+        esac
+    done < "$file"
+    if (( failed )); then
+        print_status 31 '失败' "未完全恢复，已保留 $file，请重新运行选项 12。"
         return 1
     fi
-
-    if run_speedtest_measurement; then
-        upload_mbps="${SPEEDTEST_UPLOAD%.*}"
-        download_mbps="${SPEEDTEST_DOWNLOAD%.*}"
-    else
-        upload_mbps=$(read_positive_value "请输入上传带宽(Mbit/s，默认 1000): " "1000")
-        download_mbps="$upload_mbps"
-    fi
-
-    if ! [[ "$upload_mbps" =~ ^[0-9]+$ ]] || (( upload_mbps <= 0 )); then
-        upload_mbps="1000"
-    fi
-    if ! [[ "$download_mbps" =~ ^[0-9]+$ ]] || (( download_mbps <= 0 )); then
-        download_mbps="$upload_mbps"
-    fi
-
-    select_tuning_rtt
-
-    cap_mb=$(get_tcp_buffer_cap_mb)
-    buffer_mb=$(calculate_smart_buffer_mb "$upload_mbps" "$SMART_REGION_CODE" "$cap_mb")
-    buffer_bytes=$((buffer_mb * 1024 * 1024))
-
-    if sudo sysctl -w net.core.rmem_max="$buffer_bytes" > /dev/null \
-        && sudo sysctl -w net.core.wmem_max="$buffer_bytes" > /dev/null \
-        && sudo sysctl -w net.ipv4.tcp_wmem="4096 65536 $buffer_bytes" > /dev/null \
-        && sudo sysctl -w net.ipv4.tcp_rmem="4096 87380 $buffer_bytes" > /dev/null \
-        && sudo sysctl -w net.ipv4.tcp_limit_output_bytes="$output_bytes" > /dev/null \
-        && sudo sysctl -w net.ipv4.tcp_slow_start_after_idle="0" > /dev/null; then
-        echo -e "BBR v3 智能带宽优化已立即生效"
-    else
-        echo -e "BBR v3 智能带宽优化应用失败，请检查当前内核是否支持这些 sysctl 项。"
-        return 1
-    fi
-
-    clean_sysctl_conf
-    clean_smart_tuning_conf
-    {
-        echo "net.core.default_qdisc=$smart_qdisc"
-        echo "net.ipv4.tcp_congestion_control=$smart_algo"
-        echo "net.core.rmem_max = $buffer_bytes"
-        echo "net.core.wmem_max = $buffer_bytes"
-        echo "net.ipv4.tcp_wmem = 4096 65536 $buffer_bytes"
-        echo "net.ipv4.tcp_rmem = 4096 87380 $buffer_bytes"
-        echo "net.ipv4.tcp_limit_output_bytes = $output_bytes"
-        echo "net.ipv4.tcp_slow_start_after_idle = 0"
-    } | sudo tee -a "$SYSCTL_CONF" > /dev/null
-
-    echo -e "智能优化配置已永久写入：$SYSCTL_CONF"
-    echo -e "  线路模式：               $SMART_REGION"
-    echo -e "  手动 RTT：                ${SMART_RTT_MS} ms"
-    echo -e "  上传/下载：               ${upload_mbps}/${download_mbps} Mbit/s"
-    echo -e "  推荐缓冲区：             ${buffer_mb}MB"
-    echo -e "  内存保护上限：           ${cap_mb}MB"
-    echo -e "  队列算法：               $(sysctl -n net.core.default_qdisc)"
-    echo -e "  拥塞控制：               $(sysctl -n net.ipv4.tcp_congestion_control)"
-    echo -e "  tcp_wmem:                 $(sysctl -n net.ipv4.tcp_wmem)"
-    echo -e "  tcp_rmem:                 $(sysctl -n net.ipv4.tcp_rmem)"
-    echo -e "  tcp_limit_output_bytes:   $(sysctl -n net.ipv4.tcp_limit_output_bytes)"
-    echo -e "  tcp_slow_start_after_idle: $(sysctl -n net.ipv4.tcp_slow_start_after_idle)"
+    sudo rm -f "$file" || return 1
+    echo '已恢复实验前的运行参数。'
 }
 
-# 函数：应用极限测速挑战模式
-apply_extreme_speedtest_tuning() {
-    local extreme_algo="bbr"
-    local extreme_qdisc="fq"
-    local buffer_bytes="1073741824"
-    local output_bytes="268435456"
-    local backlog="1000000"
-    local txqueuelen="100000"
-    local iface
-
-    echo -e "正在应用 BBR v3 疯批模式..."
-    echo -e "该模式只适合自有链路极限测速，不适合日常使用。"
-    echo -e "它会优先压榨吞吐，可能显著增加重传、抖动、排队延迟和内存占用。"
-
-    load_qdisc_module "$extreme_qdisc"
-
-    if sudo sysctl -w net.core.default_qdisc="$extreme_qdisc" > /dev/null \
-        && sudo sysctl -w net.ipv4.tcp_congestion_control="$extreme_algo" > /dev/null; then
-        echo -e "已启用 BBR + FQ"
-    else
-        echo -e "BBR + FQ 启用失败，请确认当前内核支持 BBR 和 fq。"
-        return 1
+apply_extreme_speedtest_tuning() (
+    local entry iface state length found=0
+    local -a values=(
+        net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr
+        net.core.rmem_max=1073741824 net.core.wmem_max=1073741824
+        'net.ipv4.tcp_wmem=4096 1048576 1073741824' 'net.ipv4.tcp_rmem=4096 1048576 1073741824'
+        net.ipv4.tcp_limit_output_bytes=268435456 net.ipv4.tcp_slow_start_after_idle=0
+        net.core.netdev_max_backlog=1000000 net.core.optmem_max=1073741824 net.core.somaxconn=65535
+        net.ipv4.tcp_notsent_lowat=4294967295 net.ipv4.tcp_autocorking=0 net.ipv4.tcp_no_metrics_save=1
+        net.ipv4.tcp_mtu_probing=1 net.ipv4.tcp_fastopen=3 net.ipv4.tcp_window_scaling=1
+        net.ipv4.tcp_moderate_rcvbuf=1 net.ipv4.tcp_ecn=0
+    )
+    if [[ -f "$RUNTIME_DIR/experiment" ]]; then
+        confirm '发现未恢复的实验快照，立即恢复？' || return 1
+        restore_experiment
+        return $?
     fi
-
-    apply_qdisc_to_active_interfaces "$extreme_qdisc" || true
-
-    if ensure_iproute2_tools; then
-        while IFS= read -r iface; do
-            [[ -z "$iface" ]] && continue
-            if sudo ip link set dev "$iface" txqueuelen "$txqueuelen" 2>/dev/null; then
-                echo -e "当前网卡 $iface 的 txqueuelen 已拉高到 $txqueuelen"
-            else
-                echo -e "当前网卡 $iface 设置 txqueuelen 失败，继续应用 TCP 参数"
-            fi
-        done < <(get_default_route_interfaces)
-    fi
-
-    if sudo sysctl -w net.core.rmem_max="$buffer_bytes" > /dev/null \
-        && sudo sysctl -w net.core.wmem_max="$buffer_bytes" > /dev/null \
-        && sudo sysctl -w net.ipv4.tcp_wmem="4096 1048576 $buffer_bytes" > /dev/null \
-        && sudo sysctl -w net.ipv4.tcp_rmem="4096 1048576 $buffer_bytes" > /dev/null \
-        && sudo sysctl -w net.ipv4.tcp_limit_output_bytes="$output_bytes" > /dev/null \
-        && sudo sysctl -w net.ipv4.tcp_slow_start_after_idle="0" > /dev/null; then
-        echo -e "核心极限测速参数已立即生效"
-    else
-        echo -e "疯批模式核心参数应用失败，请检查当前内核是否支持这些 sysctl 项。"
-        return 1
-    fi
-
-    sudo sysctl -w net.core.netdev_max_backlog="$backlog" > /dev/null 2>&1 || true
-    sudo sysctl -w net.core.optmem_max="$buffer_bytes" > /dev/null 2>&1 || true
-    sudo sysctl -w net.core.somaxconn="65535" > /dev/null 2>&1 || true
-    sudo sysctl -w net.ipv4.tcp_notsent_lowat="4294967295" > /dev/null 2>&1 || true
-    sudo sysctl -w net.ipv4.tcp_autocorking="0" > /dev/null 2>&1 || true
-    sudo sysctl -w net.ipv4.tcp_no_metrics_save="1" > /dev/null 2>&1 || true
-    sudo sysctl -w net.ipv4.tcp_mtu_probing="1" > /dev/null 2>&1 || true
-    sudo sysctl -w net.ipv4.tcp_fastopen="3" > /dev/null 2>&1 || true
-    sudo sysctl -w net.ipv4.tcp_window_scaling="1" > /dev/null 2>&1 || true
-    sudo sysctl -w net.ipv4.tcp_moderate_rcvbuf="1" > /dev/null 2>&1 || true
-    sudo sysctl -w net.ipv4.tcp_ecn="0" > /dev/null 2>&1 || true
-
-    clean_sysctl_conf
-    clean_smart_tuning_conf
-    {
-        echo "net.core.default_qdisc=$extreme_qdisc"
-        echo "net.ipv4.tcp_congestion_control=$extreme_algo"
-        echo "net.core.rmem_max = $buffer_bytes"
-        echo "net.core.wmem_max = $buffer_bytes"
-        echo "net.core.optmem_max = $buffer_bytes"
-        echo "net.core.netdev_max_backlog = $backlog"
-        echo "net.core.somaxconn = 65535"
-        echo "net.ipv4.tcp_wmem = 4096 1048576 $buffer_bytes"
-        echo "net.ipv4.tcp_rmem = 4096 1048576 $buffer_bytes"
-        echo "net.ipv4.tcp_limit_output_bytes = $output_bytes"
-        echo "net.ipv4.tcp_slow_start_after_idle = 0"
-        echo "net.ipv4.tcp_notsent_lowat = 4294967295"
-        echo "net.ipv4.tcp_autocorking = 0"
-        echo "net.ipv4.tcp_no_metrics_save = 1"
-        echo "net.ipv4.tcp_mtu_probing = 1"
-        echo "net.ipv4.tcp_fastopen = 3"
-        echo "net.ipv4.tcp_window_scaling = 1"
-        echo "net.ipv4.tcp_moderate_rcvbuf = 1"
-        echo "net.ipv4.tcp_ecn = 0"
-    } | sudo tee -a "$SYSCTL_CONF" > /dev/null
-
-    echo -e "疯批模式配置已永久写入：$SYSCTL_CONF"
-    echo -e "  队列算法：               $(sysctl -n net.core.default_qdisc)"
-    echo -e "  拥塞控制：               $(sysctl -n net.ipv4.tcp_congestion_control)"
-    echo -e "  tcp_wmem:                 $(sysctl -n net.ipv4.tcp_wmem)"
-    echo -e "  tcp_rmem:                 $(sysctl -n net.ipv4.tcp_rmem)"
-    echo -e "  tcp_limit_output_bytes:   $(sysctl -n net.ipv4.tcp_limit_output_bytes)"
-    echo -e "  tcp_slow_start_after_idle: $(sysctl -n net.ipv4.tcp_slow_start_after_idle)"
-}
-
-# 函数：清空本脚本写入的网络优化配置
-clear_network_optimizations() {
-    echo -e "正在清空本脚本写入的网络优化配置..."
-    clean_sysctl_conf
-    clean_smart_tuning_conf
-    sudo rm -f "$MODULES_CONF"
-    sudo sysctl --system > /dev/null 2>&1 || true
-
-    echo -e "已清空网络优化持久配置"
-    echo -e "  已清理：$SYSCTL_CONF 中的 BBR/qdisc/TCP buffer 参数"
-    echo -e "  已删除：$MODULES_CONF"
-    echo -e "  当前运行态参数可能要到重启后完全恢复为系统默认值。"
-}
-
-# 函数：加载队列调度模块
-load_qdisc_module() {
-    local qdisc_name="$1"
-    local module_name="sch_$qdisc_name"
-    local previous_qdisc
-    local applied_qdisc
-
-    previous_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)
-
-    if ! lsmod | grep -q "^${module_name//-/_}"; then
-        sudo modprobe "$module_name" 2>/dev/null || true
-    fi
-
-    if sudo sysctl -w net.core.default_qdisc="$qdisc_name" > /dev/null 2>&1; then
-        applied_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)
-        if [[ -n "$previous_qdisc" ]]; then
-            sudo sysctl -w net.core.default_qdisc="$previous_qdisc" > /dev/null 2>&1 || true
-        fi
-        if [[ "$applied_qdisc" == "$qdisc_name" ]]; then
-            return 0
-        fi
-    fi
-
-    echo -e "正在加载内核模块 $module_name..."
-    if sudo modprobe "$module_name" 2>/dev/null; then
-        if sudo sysctl -w net.core.default_qdisc="$qdisc_name" > /dev/null 2>&1; then
-            applied_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)
-            if [[ -n "$previous_qdisc" ]]; then
-                sudo sysctl -w net.core.default_qdisc="$previous_qdisc" > /dev/null 2>&1 || true
-            fi
-            if [[ "$applied_qdisc" == "$qdisc_name" ]]; then
-                echo -e "队列算法 $qdisc_name 可用"
-                return 0
-            fi
-        fi
-    fi
-
-    echo -e "队列算法 $qdisc_name 不可用，可能当前内核缺少 $module_name"
-    return 1
-}
-
-# 函数：确保可以操作当前网卡队列
-ensure_iproute2_tools() {
-    if command -v ip > /dev/null 2>&1 && command -v tc > /dev/null 2>&1; then
-        return 0
-    fi
-
-    echo -e "正在安装 iproute2，用于立即切换当前网卡队列算法..."
-    sudo apt-get update > /dev/null 2>&1 || true
-    if sudo apt-get install -y iproute2 > /dev/null 2>&1; then
-        return 0
-    fi
-
-    echo -e "安装失败，当前网卡队列无法立即替换；仍会写入 default_qdisc。"
-    return 1
-}
-
-# 函数：获取默认路由出口网卡
-get_default_route_interfaces() {
-    {
-        ip -o route show default 2>/dev/null || true
-        ip -o -6 route show default 2>/dev/null || true
-    } | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") print $(i + 1)}' | sort -u
-}
-
-# 函数：让当前默认出口网卡立即切换队列算法
-apply_qdisc_to_active_interfaces() {
-    local qdisc_name="$1"
-    local interfaces=()
-    local iface
-    local applied=0
-    local failed=0
-
-    if ! ensure_iproute2_tools; then
-        return 0
-    fi
-
+    print_section '极限测速（临时实验）'
+    echo '缓冲区上限 1 GiB，发送队列长度 100000。可能增加延迟、丢包和内存压力。'
+    echo '仅限自有链路。请保持此终端开启，在另一个终端测速。'
+    state=$(read_settings "${values[@]}") || return 1
     while IFS= read -r iface; do
-        [[ -n "$iface" ]] && interfaces+=("$iface")
-    done < <(get_default_route_interfaces)
-
-    if [[ ${#interfaces[@]} -eq 0 ]]; then
-        echo -e "未找到默认路由出口网卡，已仅设置 default_qdisc。"
-        return 0
-    fi
-
-    for iface in "${interfaces[@]}"; do
-        if sudo tc qdisc replace dev "$iface" root "$qdisc_name" 2>/dev/null; then
-            echo -e "当前网卡 $iface 已切换为 $qdisc_name"
-            applied=1
-        else
-            echo -e "当前网卡 $iface 切换 $qdisc_name 失败"
-            failed=1
+        [[ -n "$iface" ]] || continue
+        if [[ "$(root_queue "$iface")" != 'fq '* ]]; then
+            echo "请先通过选项 4 检查并切换 $iface 到 FQ，以保留原有队列结构。"
+            return 1
         fi
-    done
+        read -r length < "/sys/class/net/$iface/tx_queue_len" || return 1
+        state+=$'\n'"link:$iface=$length"
+        found=1
+    done < <(get_default_route_interfaces)
+    (( found )) || { echo '未找到出口网卡。'; return 1; }
+    confirm '确认临时应用，结束后恢复？' || return 0
+    sudo install -d -m 755 "$RUNTIME_DIR" && atomic_write "$RUNTIME_DIR/experiment" <<< "$state" || return 1
+    trap 'restore_experiment || exit 1' EXIT
+    trap 'exit 1' HUP INT TERM
+    write_settings "${values[@]}" || return 1
+    while IFS= read -r entry; do
+        [[ "$entry" == link:* ]] || continue
+        iface=${entry%=*}
+        sudo ip link set dev "${iface#link:}" txqueuelen 100000 || return 1
+    done <<< "$state"
+    read -rp '已临时应用。测速结束后按回车恢复：' _ || :
+)
 
-    if [[ "$applied" -eq 1 ]]; then
-        return 0
-    fi
-
-    [[ "$failed" -eq 1 ]] && return 1
-    return 0
-}
-
-# 函数：根据队列算法是否为模块，决定是否写入开机加载
-persist_qdisc_module() {
-    local qdisc_name="$1"
-    local module_name="sch_$qdisc_name"
-
-    if [[ "$qdisc_name" == "fq" ]]; then
-        sudo rm -f "$MODULES_CONF"
-        print_status 32 '成功' '更改已永久保存。'
-        return 0
-    fi
-
-    if modinfo "$module_name" > /dev/null 2>&1 || lsmod | grep -q "^${module_name//-/_}"; then
-        echo "$module_name" | sudo tee "$MODULES_CONF" > /dev/null
-        echo -e "更改已永久保存，模块 $module_name 将在开机时自动加载。"
-    else
-        sudo rm -f "$MODULES_CONF"
-        echo -e "更改已永久保存；$qdisc_name 可能为内置队列，无需写入模块加载配置。"
-    fi
-}
 
 # 函数：确保安全规则存在（不存在则追加）
 ensure_security_rule() {
     local rule="$1"
     local changed_var="$2"
     if ! grep -Fqx "$rule" "$SECURITY_MODPROBE_CONF" 2>/dev/null; then
-        echo "$rule" | sudo tee -a "$SECURITY_MODPROBE_CONF" > /dev/null
-        eval "$changed_var=1"
+        echo "$rule" | sudo tee -a "$SECURITY_MODPROBE_CONF" > /dev/null || return 1
+        printf -v "$changed_var" '%s' 1
     fi
 }
 
@@ -1045,9 +795,9 @@ current_kernel_disables_aead() {
 apply_security_mitigations() {
     local changed=0
 
-    sudo touch "$SECURITY_MODPROBE_CONF"
+    sudo touch "$SECURITY_MODPROBE_CONF" || return 1
     if ! grep -Fqx "# Managed by Actions-bbr-v3" "$SECURITY_MODPROBE_CONF" 2>/dev/null; then
-        echo "# Managed by Actions-bbr-v3" | sudo tee -a "$SECURITY_MODPROBE_CONF" > /dev/null
+        echo "# Managed by Actions-bbr-v3" | sudo tee -a "$SECURITY_MODPROBE_CONF" > /dev/null || return 1
         changed=1
     fi
 
@@ -1055,8 +805,8 @@ apply_security_mitigations() {
     # legacy algif_aead runtime blacklists written by older script versions.
     if grep -Eq '^(blacklist algif_aead|install algif_aead /bin/false)$' "$SECURITY_MODPROBE_CONF" 2>/dev/null; then
         if current_kernel_disables_aead; then
-            sudo sed -i '/^blacklist algif_aead$/d' "$SECURITY_MODPROBE_CONF"
-            sudo sed -i '/^install algif_aead \/bin\/false$/d' "$SECURITY_MODPROBE_CONF"
+            sudo sed -i '/^blacklist algif_aead$/d' "$SECURITY_MODPROBE_CONF" || return 1
+            sudo sed -i '/^install algif_aead \/bin\/false$/d' "$SECURITY_MODPROBE_CONF" || return 1
             changed=1
             echo -e "已移除旧的 algif_aead 黑名单；CVE-2026-31431 风险由当前内核配置侧收敛"
         else
@@ -1065,12 +815,12 @@ apply_security_mitigations() {
     fi
 
     # Dirty Frag mitigation
-    ensure_security_rule "blacklist esp4" changed
-    ensure_security_rule "install esp4 /bin/false" changed
-    ensure_security_rule "blacklist esp6" changed
-    ensure_security_rule "install esp6 /bin/false" changed
-    ensure_security_rule "blacklist rxrpc" changed
-    ensure_security_rule "install rxrpc /bin/false" changed
+    ensure_security_rule "blacklist esp4" changed || return 1
+    ensure_security_rule "install esp4 /bin/false" changed || return 1
+    ensure_security_rule "blacklist esp6" changed || return 1
+    ensure_security_rule "install esp6 /bin/false" changed || return 1
+    ensure_security_rule "blacklist rxrpc" changed || return 1
+    ensure_security_rule "install rxrpc /bin/false" changed || return 1
 
     for mod in esp4 esp6 rxrpc; do
         if lsmod | grep -q "^$mod"; then
@@ -1084,47 +834,6 @@ apply_security_mitigations() {
 
     if [[ "$changed" -eq 1 ]]; then
         echo -e "已写入安全策略：$SECURITY_MODPROBE_CONF"
-    fi
-}
-
-# 函数：询问是否永久保存更改
-ask_to_save() {
-    # 首先尝试加载队列调度模块
-    load_qdisc_module "$QDISC"
-    
-    # 立即应用设置
-    echo -e "正在应用配置..."
-    sudo sysctl -w net.core.default_qdisc="$QDISC" > /dev/null 2>&1
-    sudo sysctl -w net.ipv4.tcp_congestion_control="$ALGO" > /dev/null 2>&1
-    apply_qdisc_to_active_interfaces "$QDISC" || return 1
-    
-    # 验证是否生效
-    NEW_QDISC=$(sysctl -n net.core.default_qdisc 2>/dev/null)
-    NEW_ALGO=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
-    
-    if [[ "$NEW_QDISC" == "$QDISC" && "$NEW_ALGO" == "$ALGO" ]]; then
-        print_status 32 '成功' '配置已立即生效！'
-        echo -e "  当前队列算法：$NEW_QDISC"
-        echo -e "  当前拥塞控制：$NEW_ALGO"
-    else
-        print_status 31 '失败' '配置应用失败！'
-        echo -e "  队列算法期望：$QDISC，实际：$NEW_QDISC"
-        echo -e "  拥塞控制期望：$ALGO，实际：$NEW_ALGO"
-        echo -e "  可能原因：当前内核不支持 $QDISC 队列算法"
-        return 1
-    fi
-    
-    echo -n -e "要将这些配置永久保存到 $SYSCTL_CONF 吗？(y/n): "
-    read -r SAVE
-    if [[ "$SAVE" == "y" || "$SAVE" == "Y" ]]; then
-        clean_sysctl_conf
-        echo "net.core.default_qdisc=$QDISC" | sudo tee -a "$SYSCTL_CONF" > /dev/null
-        echo "net.ipv4.tcp_congestion_control=$ALGO" | sudo tee -a "$SYSCTL_CONF" > /dev/null
-        sudo sysctl --system > /dev/null 2>&1
-
-        persist_qdisc_module "$QDISC"
-    else
-        print_status 33 '警告' '未永久保存，重启后会恢复原设置。'
     fi
 }
 
@@ -1184,10 +893,11 @@ select_kernel_profile() {
     print_section '安装 BBR v3'
     echo -e " 1. BBR v3 标准版（推荐日常使用）"
     echo -e " 2. BBR v3 Max 激进吞吐版（自有链路测速实验）"
-    printf '\n%s' '请选择内核类型 (1-2，默认 1): '
-    read -r PROFILE_CHOICE
+    printf '\n%s' '请选择内核类型 (0 返回，默认 1): '
+    read -r PROFILE_CHOICE || return 1
 
     case "${PROFILE_CHOICE:-1}" in
+        0) KERNEL_PROFILE=""; return 0 ;;
         1)
             KERNEL_PROFILE="standard"
             ;;
@@ -1393,6 +1103,10 @@ install_packages() {
         return 1
     fi
     validate_kernel_packages "$package_dir" || return 1
+    if [[ -n "${2:-}" && "$KERNEL_PACKAGE_RELEASE" != "$2" ]]; then
+        echo '下载的内核与所选版本或类型不一致，已停止安装。'
+        return 1
+    fi
     sudo mkdir -p "$BOOT_BACKUP_DIR" || return 1
     backup_dir=$(sudo mktemp -d "$BOOT_BACKUP_DIR/install.XXXXXX") || return 1
     backup_bootloader_state "$backup_dir" || return 1
@@ -1418,282 +1132,332 @@ install_packages() {
     fi
 }
 
-# 每次安装只使用本次下载的 image/headers，不替换发行版的 linux-libc-dev。
-download_and_install_release() (
-    local release_data="$1"
-    local tag="$2"
-    local package_dir asset_urls url
-    asset_urls=$(printf '%s\n' "$release_data" | jq -r --arg tag "$tag" '
-        .[] | select(.tag_name == $tag) | .assets[]
-        | select(.name | test("^linux-(image|headers)-.*\\.deb$"))
-        | select(.name | test("(-dbg_|-dbgsym_)"; "i") | not)
-        | .browser_download_url
-    ') || return 1
-    if [[ -z "$asset_urls" ]]; then
-        echo -e "该版本没有可安装的内核包。"
-        return 1
+
+
+fetch_asset() {
+    local id="$1" url="$2" out="$3" size="$4" digest="$5" status
+    local opts=(-q -fL --proto '=https' --connect-timeout 8 --speed-time 20 --speed-limit 1024
+                --max-time 900 --progress-bar -o "$out.part" -w '%{http_code}')
+    if ! status=$(curl "${opts[@]}" "$url"); then
+        print_status 33 '注意' "直链失败（HTTP ${status:-000}），切换到 GitHub API。"
+        curl "${opts[@]}" --retry 1 -H 'Accept: application/octet-stream' \
+            "https://api.github.com/repos/$PROJECT_REPO/releases/assets/$id" >/dev/null ||
+            { echo '备用下载也失败，已停止安装。'; return 1; }
     fi
+    if [[ ! -s "$out.part" || "$(stat -c %s "$out.part")" != "$size" ]]; then
+        echo '文件大小不符，已停止安装。'; return 1
+    fi
+    if [[ "$digest" == '-' ]]; then
+        print_status 33 '警告' '此历史版本未提供 SHA-256。'
+        confirm '仅使用文件大小和包元数据检查，继续？' || return 1
+    elif [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] &&
+        printf '%s  %s\n' "${digest#sha256:}" "$out.part" | sha256sum -c --status; then
+        print_status 32 '通过' 'SHA-256 校验成功。'
+    else
+        echo 'SHA-256 校验失败，已停止安装。'; return 1
+    fi
+    mv "$out.part" "$out"
+}
+
+download_and_install_release() (
+    local release_data="$1" tag="$2" profile=standard expected package_dir rows name id url size digest i=0
+    [[ "$tag" != *-max ]] || profile=max
+    expected=$(get_expected_installed_version "$tag" "$profile")
+    rows=$(jq -er --arg tag "$tag" --arg ver "$expected" '
+        [.[] | select(.tag_name == $tag) | .assets[]
+        | select((.name | startswith("linux-image-"+$ver+"_") or startswith("linux-headers-"+$ver+"_"))
+                 and (.name | endswith(".deb")))]
+        | if length==2 and (any(.[]; .name|startswith("linux-image-"))) and
+            (any(.[]; .name|startswith("linux-headers-"))) then
+            .[] | [.name,.id,.browser_download_url,.size,(.digest // "-")] | @tsv
+          else error("需要对应的 image 和 headers 包") end' <<< "$release_data") || return 1
     package_dir=$(mktemp -d "${TMPDIR:-/tmp}/bbrv3.XXXXXX") || return 1
     trap 'rm -rf "$package_dir"' EXIT
-    while IFS= read -r url; do
-        echo -e "正在下载：$url"
-        wget -q --show-progress "$url" -O "$package_dir/${url##*/}" || return 1
-    done <<< "$asset_urls"
-    install_packages "$package_dir"
+    while IFS=$'\t' read -r name id url size digest <&3; do
+        if [[ ! "$id" =~ ^[0-9]+$ || ! "$size" =~ ^[1-9][0-9]*$ ||
+              ! "$name" =~ ^linux-[a-zA-Z0-9._+-]+\.deb$ || "$url" != https://* ]]; then
+            echo '发布文件信息异常，已停止。'; return 1
+        fi
+        printf '[%d/2] %s (%d MiB)\n' "$((++i))" "${name%%_*}" "$(((size+1048575)/1048576))"
+        fetch_asset "$id" "$url" "$package_dir/$name" "$size" "$digest" || return 1
+    done 3<<< "$rows"
+    install_packages "$package_dir" "$expected"
 )
 
-# 函数：检查并安装最新版本
-install_latest_version() {
-    local profile="${1:-standard}"
-    local profile_label
-    local arch_filter
-    local expected_version
+list_tags() {
+    local filter="$1" suffix=''
+    [[ "$2" != max ]] || suffix='-max'
+    jq -r --arg prefix "$filter-" --arg suffix "$suffix" '
+        .[] | select(.draft!=true and .prerelease!=true)
+        | select(.tag_name | test("^"+$prefix+"[0-9]+\\.[0-9]+\\.[0-9]+"+$suffix+"$"))
+        | (.tag_name | ltrimstr($prefix) | sub("-max$";"")) as $v
+        | ($v+"-brian952700-bbrv3"+$suffix+"_") as $release
+        | select(all(["image","headers"][] as $kind | [.assets[] |
+            select(.name | startswith("linux-"+$kind+"-"+$release) and endswith(".deb"))] | length; .==1))
+        | .tag_name' | sort -Vru
+}
 
+install_version() {
+    local mode="$1" profile="$2" filter label data tags tag best="" best_data="" choice installed expected page=1 count
+    local choices=()
     assert_supported_kernel_install_system || return 1
-    profile_label=$(get_profile_label "$profile")
+    prepare_action curl jq awk sysctl || return 1
+    filter=$(get_arch_filter)
+    label=$(get_profile_label "$profile")
+    while :; do
+        printf '正在获取 %s 版本信息（第 %d 页）...\n' "$label" "$page"
+        data=$(gh_api_get "https://api.github.com/repos/$PROJECT_REPO/releases?per_page=100&page=$page") ||
+            { echo '版本查询失败，请检查网络或 GitHub API 限额。'; return 1; }
+        check_release_api_response "$data" || return 1
+        count=$(jq length <<< "$data") || return 1
+        tags=$(list_tags "$filter" "$profile" <<< "$data") || return 1
+        if [[ "$mode" == 1 ]]; then
+            tag=${tags%%
+            if (( count == 100 )); then page=$((page+1)); continue; fi
+            echo '没有更多匹配的完整版本。'; return 1
+        fi
+        mapfile -t choices <<< "$tags"
+        if [[ "$mode" == 1 ]]; then
+            tag="${choices[0]}"
+            installed=$(get_installed_version "$profile" || :)
+            expected=$(get_expected_installed_version "$tag" "$profile")
+            printf '仓库版本    %s\n已安装      %s\n正在运行    %s\n' "$tag" "${installed:-无}" "$(uname -r)"
+            if [[ -n "$installed" ]] && version_ge "$installed" "$expected"; then
+                echo '已安装此版本或更高版本，不自动降级。'
+                [[ "$(uname -r)" == "$installed" ]] || echo '运行版本不同，请核对启动项和重启状态。'
+                return 0
+            fi
+            break
+        fi
+        print_section "$label"
+        for choice in "${!choices[@]}"; do printf '%3d. %s\n' "$((choice+1))" "${choices[choice]}"; done
+        if (( count == 100 )); then echo '  n. 下一页'; fi
+        read -rp '版本编号（0 返回）：' choice || return 1
+        [[ "$choice" != 0 ]] || { RETURN_MENU=1; return 0; }
+        if [[ "$choice" == n && "$count" == 100 ]]; then page=$((page+1)); continue; fi
+        if [[ ! "$choice" =~ ^[1-9][0-9]{0,2}$ ]] || (( choice > ${#choices[@]} )); then
+            echo '无效编号。'; return 1
+        fi
+        tag="${choices[choice-1]}"
+        break
+    done
+    echo "将安装 $tag。"
+    download_and_install_release "$data" "$tag"
+}
+\n'*}
+            if [[ -n "$tag" ]] && { [[ -z "$best" ]] || version_ge "$tag" "$best"; }; then
+                best=$tag
+                best_data=$data
+            fi
+            if (( count == 100 )); then page=$((page+1)); continue; fi
+            tags=$best
+            data=$best_data
+        fi
+        if [[ -z "$tags" ]]; then
+            if (( count == 100 )); then page=$((page+1)); continue; fi
+            echo '没有更多匹配的完整版本。'; return 1
+        fi
+        mapfile -t choices <<< "$tags"
+        if [[ "$mode" == 1 ]]; then
+            tag="${choices[0]}"
+            installed=$(get_installed_version "$profile" || :)
+            expected=$(get_expected_installed_version "$tag" "$profile")
+            printf '仓库版本    %s\n已安装      %s\n正在运行    %s\n' "$tag" "${installed:-无}" "$(uname -r)"
+            if [[ -n "$installed" ]] && version_ge "$installed" "$expected"; then
+                echo '已安装此版本或更高版本，不自动降级。'
+                [[ "$(uname -r)" == "$installed" ]] || echo '运行版本不同，请核对启动项和重启状态。'
+                return 0
+            fi
+            break
+        fi
+        print_section "$label"
+        for choice in "${!choices[@]}"; do printf '%3d. %s\n' "$((choice+1))" "${choices[choice]}"; done
+        if (( count == 100 )); then echo '  n. 下一页'; fi
+        read -rp '版本编号（0 返回）：' choice || return 1
+        [[ "$choice" != 0 ]] || { RETURN_MENU=1; return 0; }
+        if [[ "$choice" == n && "$count" == 100 ]]; then page=$((page+1)); continue; fi
+        if [[ ! "$choice" =~ ^[1-9][0-9]{0,2}$ ]] || (( choice > ${#choices[@]} )); then
+            echo '无效编号。'; return 1
+        fi
+        tag="${choices[choice-1]}"
+        break
+    done
+    echo "将安装 $tag。"
+    download_and_install_release "$data" "$tag"
+}
 
-    echo -e "正在从 GitHub 获取 ${profile_label} 最新版本信息..."
-    BASE_URL="https://api.github.com/repos/${PROJECT_REPO}/releases"
-    RELEASE_DATA=$(gh_api_get "$BASE_URL")
-    if [[ -z "$RELEASE_DATA" ]]; then
-        print_status 31 '失败' '获取版本信息失败。请检查网络连接或 API 状态。'
-        return 1
-    fi
-    check_release_api_response "$RELEASE_DATA" || return 1
 
-    arch_filter=$(get_arch_filter)
-    LATEST_TAG_NAME=$(echo "$RELEASE_DATA" | jq -r --arg filter "$arch_filter" --arg profile "$profile" '
-      map(
-        select(.tag_name | test("^" + $filter + "-[0-9]"; "i"))
-        | select(if $profile == "max" then (.tag_name | endswith("-max")) else ((.tag_name | endswith("-max")) | not) end)
-      )
-      | sort_by(.published_at)
-      | .[-1].tag_name
-    ')
+bootable_kernel() {
+    local release="$1"
+    [[ -s "$BOOT_DIR/vmlinuz-$release" && -s "$BOOT_DIR/initrd.img-$release" ]] &&
+        [[ "$(dpkg-query -W -f='${Status}' "linux-image-$release" 2>/dev/null)" == "install ok installed" ]] &&
+        sudo grep -Fq "vmlinuz-$release" "$BOOT_DIR/grub/grub.cfg" &&
+        sudo grep -Fq "initrd.img-$release" "$BOOT_DIR/grub/grub.cfg"
+}
 
-    if [[ -z "$LATEST_TAG_NAME" || "$LATEST_TAG_NAME" == "null" ]]; then
-        echo -e "未找到适合当前架构 ($ARCH) 的 ${profile_label} 最新版本。请先在本仓库 Actions 完成构建：https://github.com/${PROJECT_REPO}/actions/workflows/build.yml"
-        return 1
-    fi
-    echo -e "检测到最新版本：$LATEST_TAG_NAME"
-
-    INSTALLED_VERSION=$(get_installed_version "$profile")
-    echo -e "当前已安装版本：${INSTALLED_VERSION:-"未安装"}"
-
-    expected_version=$(get_expected_installed_version "$LATEST_TAG_NAME" "$profile")
-
-    if [[ -n "$INSTALLED_VERSION" && "$INSTALLED_VERSION" == "$expected_version" ]]; then
-        # 修复了此处的颜文字，将反引号 ` 替换为单引号 '
-        echo -e "您已安装最新 ${profile_label}，无需更新！"
+uninstall_kernels() {
+    local running pkg status release file backup='' plan action name packages
+    local targets=()
+    running=$(uname -r) || return 1
+    packages=$(dpkg-query -W -f='${db:Status-Status} ${Package}\n' 'linux-image-*' 'linux-headers-*' 2>/dev/null) || return 1
+    while read -r status pkg; do
+        [[ "$status" == installed && "$pkg" =~ ^linux-(image|headers)-([0-9]+\.[0-9]+\.[0-9]+-brian952700-bbrv3(-max)?)$ ]] || continue
+        release=${BASH_REMATCH[2]}
+        [[ "$release" == "$running" ]] || targets+=("$pkg")
+    done <<< "$packages"
+    printf '保留运行中的内核 %s 及其头文件。\n' "$running"
+    if (( ! ${#targets[@]} )); then
+        echo '没有其他可卸载的项目内核。若要卸载当前版本，请先启动发行版内核。'
         return 0
     fi
-
-    echo -e "发现新版本或未安装内核，准备下载..."
-    download_and_install_release "$RELEASE_DATA" "$LATEST_TAG_NAME"
-}
-
-# 函数：安装指定版本
-install_specific_version() {
-    local profile="${1:-standard}"
-    local profile_label
-    local arch_filter
-
-    assert_supported_kernel_install_system || return 1
-    profile_label=$(get_profile_label "$profile")
-
-    BASE_URL="https://api.github.com/repos/${PROJECT_REPO}/releases"
-    RELEASE_DATA=$(gh_api_get "$BASE_URL")
-    if [[ -z "$RELEASE_DATA" ]]; then
-        print_status 31 '失败' '获取版本信息失败。请检查网络连接或 API 状态。'
-        return 1
-    fi
-    check_release_api_response "$RELEASE_DATA" || return 1
-
-    arch_filter=$(get_arch_filter)
-    MATCH_TAGS=$(echo "$RELEASE_DATA" | jq -r --arg filter "$arch_filter" --arg profile "$profile" '
-      .[]
-      | select(.tag_name | test("^" + $filter + "-[0-9]"; "i"))
-      | select(if $profile == "max" then (.tag_name | endswith("-max")) else ((.tag_name | endswith("-max")) | not) end)
-      | .tag_name
-    ')
-
-    if [[ -z "$MATCH_TAGS" ]]; then
-        echo -e "未找到适合当前架构的 ${profile_label} 版本。下载与构建状态：https://github.com/${PROJECT_REPO}/releases"
-        return 1
-    fi
-
-    print_section "选择 ${profile_label} 版本"
-    IFS=$'\n' read -rd '' -a TAG_ARRAY <<<"$MATCH_TAGS"
-
-    for i in "${!TAG_ARRAY[@]}"; do
-        echo -e " $((i+1)). ${TAG_ARRAY[$i]}"
+    command -v update-grub >/dev/null || { echo '无法确认 GRUB，已取消卸载。'; return 1; }
+    for file in "$BOOT_DIR"/vmlinuz-*; do
+        release=${file##*/vmlinuz-}
+        [[ "$release" != "$running" && "$release" != *-brian952700-bbrv3* ]] || continue
+        if bootable_kernel "$release"; then backup=$release; break; fi
     done
-
-    printf '\n%s' '请输入要安装的版本编号（例如 1）：'
-    read -r CHOICE
-    
-    if ! [[ "$CHOICE" =~ ^[0-9]+$ ]] || (( CHOICE < 1 || CHOICE > ${#TAG_ARRAY[@]} )); then
-        echo -e "输入无效编号，取消操作。"
+    # 运行中的发行版内核本身也可作为卸载项目内核后的回退项。
+    if [[ -z "$backup" && "$running" != *-brian952700-bbrv3* ]] && bootable_kernel "$running"; then backup=$running; fi
+    [[ -n "$backup" ]] || { echo '未找到完整的发行版内核及 GRUB 引导项，取消卸载。'; return 1; }
+    plan=$(LC_ALL=C apt-get -s purge "${targets[@]}") || return 1
+    while read -r action name _; do
+        case "$action" in
+            Remv|Purg) [[ " ${targets[*]} " == *" $name "* ]] ||
+                { echo "还会移除其他软件包 $name，取消卸载。"; return 1; } ;;
+        esac
+    done <<< "$plan"
+    echo "保留发行版内核 $backup。将卸载以下包："
+    printf '  %s\n' "${targets[@]}"
+    confirm '确认卸载上述内核包？' || return 0
+    if ! sudo apt-get purge "${targets[@]}" || ! update_bootloader || ! bootable_kernel "$backup"; then
+        print_status 31 '失败' '卸载或引导检查未完成，请检查软件包和 GRUB，暂勿重启。'
         return 1
     fi
-    
-    INDEX=$((CHOICE-1))
-    SELECTED_TAG="${TAG_ARRAY[$INDEX]}"
-    echo -e "已选择版本：$SELECTED_TAG"
-
-    download_and_install_release "$RELEASE_DATA" "$SELECTED_TAG"
+    print_status 32 '成功' '已卸载选定内核，保留当前运行内核。'
 }
 
-# 一次输出完整菜单，减少终端刷新。
+read_status() {
+    local iface queue
+    RUNNING=$(uname -r)
+    ALGO=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) || ALGO=未知
+    DEFAULT_QUEUE=$(sysctl -n net.core.default_qdisc 2>/dev/null) || DEFAULT_QUEUE=未知
+    BBR_VERSION=$(modinfo -F version tcp_bbr 2>/dev/null) || BBR_VERSION=''
+    ACTIVE=''
+    while IFS= read -r iface; do
+        [[ -n "$iface" ]] || continue
+        queue=$(root_queue "$iface")
+        ACTIVE+="${ACTIVE:+, }$iface / ${queue%% *}"
+        [[ -n "$queue" ]] || ACTIVE+=未知
+    done < <(get_default_route_interfaces)
+    ACTIVE=${ACTIVE:-无法检测}
+    STATE='未启用 BBR'
+    if [[ "$ALGO" == bbr ]]; then
+        STATE="BBR 已启用，版本 ${BBR_VERSION:-未知}"
+        [[ "$BBR_VERSION" != 3 ]] || STATE='BBR v3 已启用'
+    elif [[ "$ALGO" == 未知 ]]; then STATE='无法检测'; fi
+}
+
+show_status() {
+    local os='未知' ipv6='不可用' disabled
+    read_status
+    if [[ -r /etc/os-release ]]; then . /etc/os-release; os="${PRETTY_NAME:-未知}"; fi
+    if read -r disabled 2>/dev/null < "$IPV6_PROC_DIR/all/disable_ipv6"; then
+        if [[ "$disabled" == 1 ]]; then ipv6='禁用'; else ipv6='开启'; fi
+    fi
+    print_section 'BBR 运行状态'
+    printf '%s\n' "系统        $os / $ARCH" "运行内核    $RUNNING" "BBR 版本    ${BBR_VERSION:-无法确认}" \
+        "拥塞控制    $ALGO" "默认队列    $DEFAULT_QUEUE" "出口队列    $ACTIVE" "IPv6 全局   $ipv6" "$STATE"
+    if [[ -f "$SECURITY_MODPROBE_CONF" ]]; then
+        echo '本项目的模块策略文件存在。'
+    fi
+}
+
 print_main_menu() {
-    local title
-    title=$(terminal_label 36 'BBR 管理脚本')
-    printf '%s\n\n%s' "$title
-------------------------
-维护：brian952700
-仓库：https://github.com/$PROJECT_REPO
-当前 TCP 拥塞控制算法：$CURRENT_ALGO
-当前队列管理算法：$CURRENT_QDISC
+    local reset='' title='' num='' state='' line='----------------------------------------'
+    local entry items=()
+    local width=${COLUMNS:-} rows='' i left right group
+    local labels=('' '安装或更新' '指定版本安装' '查看运行状态' 'BBR + FQ' 'BBR + FQ_CODEL'
+        'BBR + FQ_PIE' 'BBR + CAKE' '亚太 TCP 调优' '卸载内核' '智能带宽优化' '清空调优配置'
+        '极限测速（实验）' '禁用 IPv6' '恢复 IPv6')
+    if [[ "$MENU_HAS_TTY" == 1 && -n "${TERM:-}" && "$TERM" != dumb && -z "${NO_COLOR:-}" ]]; then
+        reset=$'\033[0m'; title=$'\033[36m'; num=$'\033[94m'
+        if [[ "$STATE" == 'BBR v3 已启用' ]]; then state=$'\033[32m'; else state=$'\033[33m'; fi
+    fi
+    if [[ -z "$width" && -t 0 ]]; then read -r _ width < <(stty size 2>/dev/null) || :; fi
+    [[ "$width" =~ ^[0-9]+$ ]] || width=40
+    if (( width < 44 )); then line='------------------------'; fi
+    for group in '内核管理 1 2 3 9' '网络加速 4 5 6 7' '网络调优 8 10 11 12' 'IPv6 13 14'; do
+        read -ra items <<< "$group"
+        rows+=$'\n'"$title${items[0]}$reset"$'\n'
+        for ((i=1; i<${#items[@]}; i++)); do
+            left=${items[i]}
+            printf -v entry '%s%2d.%s %s' "$num" "$left" "$reset" "${labels[left]}"
+            rows+="$entry"
+            if (( width >= 44 )); then
+                right=${items[++i]}
+                # 固定中文双列宽度，不依赖当前 locale 的字符计数。
+                case "$left" in
+                    1) rows+='           ' ;;
+                    3|11) rows+='       ' ;;
+                    8) rows+='       ' ;;
+                    4) rows+='             ' ;;
+                    6) rows+='         ' ;;
+                    13) rows+='          ' ;;
+                esac
+                printf -v entry '%s%2d.%s %s' "$num" "$right" "$reset" "${labels[right]}"
+                rows+="$entry"
+            fi
+            rows+=$'\n'
+        done
+    done
+    printf '%s\n%s\n%s\n%s\n%s\n%s%s\n%s\n%s' \
+        "${title}BBR v3 管理   brian952700$reset" "$line" "内核  $RUNNING" \
+        "拥塞  $ALGO   $state$STATE$reset" "网卡  $ACTIVE" "$rows" "$line" \
+        ' 0. 退出    b. 本地命令    s. 模块策略' '请选择：'
+}
 
-安装与检查
- 1. 安装或更新 BBR v3 (最新版)
- 2. 指定版本安装
- 3. 检查 BBR v3 状态
-
-网络调优
- 4. 启用 BBR + FQ
- 5. 启用 BBR + FQ_CODEL
- 6. 启用 BBR + FQ_PIE
- 7. 启用 BBR + CAKE
- 8. 亚太机器 TCP 调优
-
-内核维护
- 9. 卸载 BBR 内核
-
-网络配置
-10. BBR v3 智能带宽优化
-11. 清空网络优化配置
-12. BBR v3 疯批模式（极限测速挑战）
-13. 禁用 IPv6（保留 IPv4）
-14. 恢复 IPv6" '请选择一个操作 (1-14): '
+main() {
+    local action qdisc
+    case "${1:-}" in
+        status) show_status; return ;;
+        update|install) prepare_action curl && install_quick_command; return ;;
+        '') ;;
+        *) echo '用法：b [status|update]'; return 1 ;;
+    esac
+    while :; do
+        read_status
+        print_main_menu
+        read -r action || return 0
+        case "$action" in
+            0) return 0 ;;
+            b) prepare_action curl && install_quick_command ;;
+            s)
+                echo '将禁用并尝试卸载 esp4、esp6、rxrpc，可能影响 IPsec 和 RxRPC 服务。'
+                confirm '确认应用模块策略？' || continue
+                prepare_action lsmod modprobe && apply_security_mitigations ;;
+            1|2)
+                select_kernel_profile || continue
+                [[ -n "$KERNEL_PROFILE" ]] || continue
+                install_version "$action" "$KERNEL_PROFILE" || return 1
+                [[ "${RETURN_MENU:-0}" != 1 ]] || { RETURN_MENU=0; continue; } ;;
+            3) show_status ;;
+            4|5|6|7)
+                case "$action" in 4) qdisc=fq ;; 5) qdisc=fq_codel ;; 6) qdisc=fq_pie ;; 7) qdisc=cake ;; esac
+                prepare_action sysctl ip tc modprobe modinfo && apply_queue "$qdisc" ;;
+            8) prepare_action sysctl awk && apply_apac_tuning ;;
+            9) prepare_action && uninstall_kernels ;;
+            10) apply_smart_bandwidth_tuning || return 1
+                [[ "${RETURN_MENU:-0}" != 1 ]] || { RETURN_MENU=0; continue; } ;;
+            11) prepare_action sysctl awk && clear_network_optimizations ;;
+            12) prepare_action sysctl ip tc && apply_extreme_speedtest_tuning ;;
+            13) prepare_action sysctl ip awk && disable_ipv6 ;;
+            14) prepare_action sysctl awk && restore_ipv6 ;;
+            *) echo '请输入 0–14、b 或 s。'; continue ;;
+        esac
+        return $?
+    done
 }
 
 # --- 主要执行流程 ---
-
-install_quick_command
-apply_security_mitigations
-print_main_menu
-read -r ACTION
-
-case "$ACTION" in
-    1)
-        echo -e "您选择了安装或更新 BBR v3！"
-        select_kernel_profile && install_latest_version "$KERNEL_PROFILE"
-        ;;
-    2)
-        echo -e "您选择了安装指定版本的 BBR！"
-        select_kernel_profile && install_specific_version "$KERNEL_PROFILE"
-        ;;
-    3)
-        echo -e "检查是否为 BBR v3..."
-        BBR_MODULE_INFO=$(modinfo tcp_bbr 2>/dev/null)
-        if [[ -z "$BBR_MODULE_INFO" ]]; then
-            echo -e "正在刷新模块依赖..."
-            depmod -a
-            BBR_MODULE_INFO=$(modinfo tcp_bbr 2>/dev/null)
-        fi
-        if [[ -z "$BBR_MODULE_INFO" ]]; then
-            echo -e "未加载 tcp_bbr 模块，无法检查版本。请先安装内核并重启。"
-            exit 1
-        fi
-        BBR_VERSION=$(echo "$BBR_MODULE_INFO" | awk '/^version:/ {print $2}')
-        if [[ "$BBR_VERSION" == "3" ]]; then
-            echo -e "BBR 模块版本：$BBR_VERSION (v3)"
-        else
-            echo -e "检测到 BBR 模块，但版本是：$BBR_VERSION，不是 v3！"
-        fi
-        
-        CURRENT_ALGO=$(sysctl net.ipv4.tcp_congestion_control | awk '{print $3}')
-        if [[ "$CURRENT_ALGO" == "bbr" ]]; then
-            echo -e "TCP 拥塞控制算法：$CURRENT_ALGO"
-        else
-            echo -e "当前算法不是 bbr，而是：$CURRENT_ALGO"
-        fi
-
-        if [[ "$BBR_VERSION" == "3" && "$CURRENT_ALGO" == "bbr" ]]; then
-            echo -e "检测完成，BBR v3 已正确安装并生效！"
-        else
-            echo -e "BBR v3 未完全生效。请确保已安装内核并重启，然后使用选项 4-7 启用。"
-        fi
-
-        if grep -Eq '^\s*blacklist\s+esp4' "$SECURITY_MODPROBE_CONF" 2>/dev/null \
-           && grep -Eq '^\s*blacklist\s+esp6' "$SECURITY_MODPROBE_CONF" 2>/dev/null \
-           && grep -Eq '^\s*blacklist\s+rxrpc' "$SECURITY_MODPROBE_CONF" 2>/dev/null; then
-            echo -e "Dirty Frag 缓解状态：已启用（esp4/esp6/rxrpc 已黑名单）"
-        else
-            echo -e "Dirty Frag 缓解状态：未启用"
-            echo -e "  建议重新运行脚本，或手动写入 $SECURITY_MODPROBE_CONF"
-        fi
-        ;;
-    4)
-        echo -e "使用 BBR + FQ 加速！"
-        ALGO="bbr"
-        QDISC="fq"
-        ask_to_save
-        ;;
-    5)
-        echo -e "使用 BBR + FQ_CODEL 加速！"
-        ALGO="bbr"
-        QDISC="fq_codel"
-        ask_to_save
-        ;;
-    6)
-        echo -e "使用 BBR + FQ_PIE 加速！"
-        ALGO="bbr"
-        QDISC="fq_pie"
-        ask_to_save
-        ;;
-    7)
-        echo -e "使用 BBR + CAKE 加速！"
-        ALGO="bbr"
-        QDISC="cake"
-        ask_to_save
-        ;;
-    8)
-        echo -e "您选择了亚太机器 TCP 调优！"
-        apply_apac_tuning
-        ;;
-    9)
-        echo -e "您选择了卸载 BBR 内核！"
-        PACKAGES_TO_REMOVE=$(dpkg -l | grep "brian952700" | awk '{print $2}' | tr '\n' ' ')
-        if [[ -n "$PACKAGES_TO_REMOVE" ]]; then
-            echo -e "将要卸载以下内核包: $PACKAGES_TO_REMOVE"
-            sudo apt-get remove --purge $PACKAGES_TO_REMOVE -y
-            update_bootloader
-            echo -e "内核包已卸载。请记得重启系统。"
-        else
-            echo -e "未找到由本脚本安装的 'brian952700' 内核包。"
-        fi
-        ;;
-    10)
-        echo -e "您选择了 BBR v3 智能带宽优化！"
-        apply_smart_bandwidth_tuning
-        ;;
-    11)
-        echo -e "您选择了清空网络优化配置！"
-        clear_network_optimizations
-        ;;
-    12)
-        echo -e "您选择了 BBR v3 疯批模式！"
-        apply_extreme_speedtest_tuning
-        ;;
-    13)
-        disable_ipv6
-        ;;
-    14)
-        restore_ipv6
-        ;;
-    *)
-        echo -e "无效的选项，请输入 1-14 之间的数字。"
-        ;;
-esac
+main "$@"
+# End of Actions-bbr-v3 installer
