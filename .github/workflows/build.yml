@@ -17,7 +17,7 @@ permissions:
 
 concurrency:
   group: bbrv3-kernel-build
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   preflight:
@@ -42,7 +42,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          raw_version=$(curl -fsSL https://www.kernel.org/finger_banner \
+          raw_version=$(curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 https://www.kernel.org/finger_banner \
             | awk -F: '/latest stable version/ {gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit}')
           if [ -z "$raw_version" ]; then
             echo "Failed to read latest stable kernel version from kernel.org." >&2
@@ -58,21 +58,25 @@ jobs:
             exit 1
           fi
 
-          kernel_commit=$(bash scripts/kernel-source.sh resolve "$version")
-          echo "kernel_commit=$kernel_commit" >> "$GITHUB_OUTPUT"
-          echo "raw_kernel_version=$raw_version" >> "$GITHUB_OUTPUT"
-          echo "kernel_version=$version" >> "$GITHUB_OUTPUT"
-
+          status=$(curl -fsS --retry 2 --max-time 30 -o /dev/null \
+            -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GH_REPO" -w '%{http_code}')
+          [[ "$status" == 200 ]]
           missing=0
           for arch in x86_64 arm64; do
             for suffix in "" "-max"; do
               tag="$arch-$version$suffix"
-              if gh release view "$tag" >/dev/null 2>&1; then
-                echo "$tag already exists."
-              else
-                echo "$tag is missing."
-                missing=1
-              fi
+              status=$(curl -sS --retry 2 --max-time 30 -o release.json \
+                -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GH_REPO/releases/tags/$tag" -w '%{http_code}')
+              case "$status" in
+                200)
+                  jq -e '.draft==false and .prerelease==false and
+                    any(.assets[]; .state=="uploaded" and (.name|test("^linux-image-.*\\.deb$"))) and
+                    any(.assets[]; .state=="uploaded" and (.name|test("^linux-headers-.*\\.deb$")))' release.json >/dev/null ||
+                    { echo "::error::$tag is incomplete. Inspect release assets before rebuilding."; exit 1; }
+                  echo "$tag already exists." ;;
+                404) missing=1 ;;
+                *) echo "::error::Release check failed for $tag (HTTP $status)"; exit 1 ;;
+              esac
             done
           done
 
@@ -80,6 +84,10 @@ jobs:
             echo "build_needed=false" >> "$GITHUB_OUTPUT"
             echo "All releases for $version already exist; ending workflow before build."
           else
+            kernel_commit=$(bash scripts/kernel-source.sh resolve "$version")
+            echo "kernel_commit=$kernel_commit" >> "$GITHUB_OUTPUT"
+            echo "raw_kernel_version=$raw_version" >> "$GITHUB_OUTPUT"
+            echo "kernel_version=$version" >> "$GITHUB_OUTPUT"
             echo "build_needed=true" >> "$GITHUB_OUTPUT"
             echo "At least one release for $version is missing; build will continue."
           fi
@@ -96,8 +104,8 @@ jobs:
           keep_minimum_runs: 10
 
   build:
-    needs: [preflight, cleanup]
-    if: ${{ always() && needs.preflight.outputs.build_needed == 'true' && needs.cleanup.result == 'success' }}
+    needs: preflight
+    if: needs.preflight.outputs.build_needed == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -196,7 +204,7 @@ jobs:
           else
             echo 'MODULE_DESCRIPTION("TCP BBR v3 (Bottleneck Bandwidth and RTT) - Compiled & Optimized by brian952700");' >> net/ipv4/tcp_bbr.c
           fi
-          
+
           tail -n 5 net/ipv4/tcp_bbr.c
 
       - name: 准备 .config 并禁用证书检查
@@ -296,6 +304,8 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: 下载本轮最终配置
         uses: actions/download-artifact@v4
@@ -316,6 +326,10 @@ jobs:
       - name: 回写配置基线
         run: |
           set -euxo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Baseline updates only run on main."
+            exit 0
+          fi
           if [ ! -d ./publish-markers ] || ! find ./publish-markers -type f | grep -q .; then
             echo "No published architectures found; skipping baseline update."
             exit 0
@@ -326,6 +340,12 @@ jobs:
             exit 0
           fi
 
+          git fetch origin main
+          if ! git diff --quiet "$GITHUB_SHA" origin/main -- x86-64.config arm64.config; then
+            echo "::warning::Kernel baselines changed during the build. Review the uploaded configs manually."
+            exit 0
+          fi
+          git switch -C main origin/main
           if [ -f ./publish-markers/x86_64-standard ] && [ -f ./generated-configs/x86_64.config ]; then
             cp ./generated-configs/x86_64.config ./x86-64.config
           fi
@@ -342,4 +362,12 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add x86-64.config arm64.config
           git commit -m "Refresh generated kernel config baselines [skip ci]"
-          git push
+          if ! git push origin HEAD:main; then
+            git fetch origin main
+            if ! git diff --quiet "$GITHUB_SHA" origin/main -- x86-64.config arm64.config; then
+              echo "::warning::Concurrent baseline edit. Review uploaded configs manually."
+              exit 0
+            fi
+            git rebase origin/main
+            git push origin HEAD:main
+          fi

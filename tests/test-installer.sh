@@ -294,13 +294,30 @@ test_download_filters_and_isolates_packages() (
     fixture_dir=$(mktemp -d "$TEST_DIR/download.XXXXXX")
     download_log="$fixture_dir/downloads"
     : > "$download_log"
+    local PROJECT_REPO=fixture/repo mode=direct
     release_json='[{"tag_name":"x86_64-7.3.1","assets":[
       {"name":"linux-image-7.3.1-brian952700-bbrv3_7.3.1-1_amd64.deb","browser_download_url":"https://example.invalid/linux-image-7.3.1-brian952700-bbrv3_7.3.1-1_amd64.deb"},
       {"name":"linux-headers-7.3.1-brian952700-bbrv3_7.3.1-1_amd64.deb","browser_download_url":"https://example.invalid/linux-headers-7.3.1-brian952700-bbrv3_7.3.1-1_amd64.deb"},
       {"name":"linux-image-7.3.1-brian952700-bbrv3-dbg_7.3.1-1_amd64.deb","browser_download_url":"https://example.invalid/debug.deb"},
       {"name":"linux-libc-dev_7.3.1-1_amd64.deb","browser_download_url":"https://example.invalid/libc.deb"},
       {"name":"x86_64-7.3.1.config","browser_download_url":"https://example.invalid/kernel.config"}]}]'
-    wget() { printf '%s\n' "$3" >> "$download_log"; [[ "$4" == -O ]] || return 1; touch "$5"; }
+    release_json=$(jq '.[0].assets |= (to_entries | map(.value + {id:(.key+1),size:3,
+        digest:"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}))' <<< "$release_json")
+    curl() {
+        local out='' url="${!#}"
+        printf '%s\n' "$url" >> "$download_log"
+        while (( $# )); do
+            if [[ "$1" == -o ]]; then out=$2; break; fi
+            shift
+        done
+        case "$mode:$url" in
+            offline:*|fallback:https://example.invalid/*) printf 504; return 22 ;;
+            corrupt:*) printf abd > "$out" ;;
+            truncated:*) printf a > "$out" ;;
+            *) printf abc > "$out" ;;
+        esac
+        printf 200
+    }
     install_packages() {
         [[ "$1" == */bbrv3.* ]] || fail '未使用独立临时目录'
         [[ "$(find "$1" -name '*.deb' | wc -l | tr -d ' ')" == 2 ]] || fail '下载了非内核包'
@@ -310,6 +327,147 @@ test_download_filters_and_isolates_packages() (
     [[ "$(wc -l < "$download_log" | tr -d ' ')" == 2 ]] || fail '下载筛选错误'
     ! grep -q 'libc\|debug\|config' "$download_log" || fail '下载了无关文件'
     [[ ! -e "$(cat "$fixture_dir/package-dir")" ]] || fail '下载目录未清理'
+    mode=fallback
+    download_and_install_release "$release_json" x86_64-7.3.1 > "$fixture_dir/log"
+    grep -q 504 "$fixture_dir/log"
+    [[ "$(grep -c '/releases/assets/' "$download_log")" == 2 ]]
+    rm "$fixture_dir/package-dir"
+    for mode in offline corrupt truncated; do
+        expect_failure download_and_install_release "$release_json" x86_64-7.3.1 >/dev/null
+        [[ ! -e "$fixture_dir/package-dir" ]]
+    done
+    local listings
+    listings=$(jq '.[0] as $r | [$r, ($r | .draft=true), ($r | .prerelease=true),
+        ($r | .assets=[]), ($r | walk(if type=="string" then gsub("7[.]3[.]1"; "7.3.10") else . end))]' <<< "$release_json")
+    [[ "$(list_tags x86_64 standard <<< "$listings")" == $'x86_64-7.3.10\nx86_64-7.3.1' ]]
+    [[ -z "$(list_tags arm64 standard <<< "$listings")" ]]
+    [[ -z "$(list_tags x86_64 max <<< "$listings")" ]]
+)
+
+test_offline_menu() (
+    setup_fixture
+    local ARCH=x86_64 SECURITY_MODPROBE_CONF="$CASE_DIR/no-policy" NO_COLOR=1 COLUMNS=80
+    local QUICK_COMMAND_PATH="$CASE_DIR/b" INSTALL_SCRIPT_URL=https://example.invalid/install.sh
+    sysctl() { [[ "$1" == -n ]] || { echo write >> "$COMMAND_LOG"; return 1; }
+        case "$2" in net.core.*) echo fq_codel ;; *) echo bbr ;; esac; }
+    modinfo() { echo 3; }
+    tc() { echo 'qdisc fq 0: root'; }
+    sudo() { echo sudo >> "$COMMAND_LOG"; return 1; }
+    curl() { echo curl >> "$COMMAND_LOG"; return 1; }
+    main status > "$CASE_DIR/status"
+    grep -q 'eth0 / fq' "$CASE_DIR/status"
+    grep -q 'fq_codel' "$CASE_DIR/status"
+    main <<< 0 > "$CASE_DIR/menu"
+    grep -q '14. 恢复 IPv6' "$CASE_DIR/menu"
+    ! grep -q $'\033' "$CASE_DIR/menu" || fail '非终端输出包含颜色'
+    COLUMNS=32 main <<< 0 > "$CASE_DIR/narrow"
+    grep -q '^ 2. 指定版本安装' "$CASE_DIR/narrow"
+    [[ ! -s "$COMMAND_LOG" ]]
+    echo unrelated > "$QUICK_COMMAND_PATH"
+    expect_failure install_quick_command > /dev/null
+    [[ "$(cat "$QUICK_COMMAND_PATH")" == unrelated && ! -s "$COMMAND_LOG" ]]
+    expect_failure apply_smart_bandwidth_tuning <<< $'2\ninvalid' >/dev/null
+    expect_failure apply_smart_bandwidth_tuning </dev/null >/dev/null
+)
+
+test_local_command() (
+    setup_fixture
+    local QUICK_COMMAND_PATH="$CASE_DIR/b" INSTALL_SCRIPT_URL=https://example.invalid/install.sh
+    local mode=good
+    curl() {
+        while (( $# )); do
+            if [[ "$1" == -o ]]; then
+                case "$mode" in
+                    good) cp "$ROOT_DIR/install.sh" "$2" ;;
+                    broken) head -n 10 "$ROOT_DIR/install.sh" > "$2" ;;
+                    offline) return 22 ;;
+                esac
+                return 0
+            fi
+            shift
+        done
+        return 1
+    }
+    printf 'exec bash <(curl -fsSL "%s")\n' "$INSTALL_SCRIPT_URL" > "$QUICK_COMMAND_PATH"
+    install_quick_command >/dev/null
+    [[ -x "$QUICK_COMMAND_PATH" ]]
+    for mode in offline broken; do
+        expect_failure install_quick_command >/dev/null
+        cmp "$ROOT_DIR/install.sh" "$QUICK_COMMAND_PATH"
+    done
+    "$QUICK_COMMAND_PATH" status > "$CASE_DIR/status"
+    grep -q '运行内核' "$CASE_DIR/status"
+    printf '0\n' | "$QUICK_COMMAND_PATH" > "$CASE_DIR/menu"
+    grep -q '0. 退出' "$CASE_DIR/menu"
+)
+
+test_no_downgrade() (
+    local PROJECT_REPO=fixture/repo ARCH=x86_64
+    assert_supported_kernel_install_system() { :; }
+    prepare_action() { :; }
+    dpkg-query() { echo 'installed linux-image-7.3.10-brian952700-bbrv3'; }
+    gh_api_get() {
+        echo '[{"tag_name":"x86_64-7.3.4","assets":[{"name":"linux-image-7.3.4-brian952700-bbrv3_1.deb"},{"name":"linux-headers-7.3.4-brian952700-bbrv3_1.deb"}]}]'
+    }
+    download_and_install_release() { fail '不应自动降级'; }
+    install_version 1 standard > "$TEST_DIR/check-version"
+    grep -q '不自动降级' "$TEST_DIR/check-version"
+)
+
+test_uninstall_guards() (
+    setup_fixture
+    local other='7.2.1-brian952700-bbrv3-max'
+    uname() { echo "$RELEASE"; }
+    dpkg-query() {
+        if [[ "$2" == *db:Status-Status* ]]; then
+            printf 'installed linux-image-%s\ninstalled linux-headers-%s\n' "$RELEASE" "$RELEASE"
+            echo "installed linux-image-$other"
+            echo 'installed unrelated-brian952700'
+        else echo 'install ok installed'; fi
+    }
+    apt-get() {
+        if [[ "$1" == -s ]]; then echo "Purg linux-image-$other"; return 0; fi
+        echo "$*" >> "$COMMAND_LOG"
+        return 1
+    }
+    expect_failure uninstall_kernels <<< y >/dev/null
+    [[ ! -s "$COMMAND_LOG" ]]
+    echo init > "$BOOT_DIR/initrd.img-old"
+    echo 'vmlinuz-old initrd.img-old' > "$BOOT_DIR/grub/grub.cfg"
+    uninstall_kernels <<< n >/dev/null
+    [[ ! -s "$COMMAND_LOG" ]]
+    expect_failure uninstall_kernels <<< y >/dev/null
+    [[ "$(cat "$COMMAND_LOG")" == "purge linux-image-$other" ]]
+)
+
+test_profile_rollback() (
+    setup_fixture
+    local SYSCTL_CONF="$CASE_DIR/sysctl.conf" RUNTIME_DIR="$CASE_DIR/run" value=old
+    printf '# keep\nnet.example.extra = 1\nnet.example = stale\n' > "$SYSCTL_CONF"
+    sysctl() {
+        if [[ "$1" == -n ]]; then cat "$CASE_DIR/live"
+        else printf '%s\n' "${2#*=}" > "$CASE_DIR/live"; fi
+    }
+    echo old > "$CASE_DIR/live"
+    apply_profile net.example yes net.example=new >/dev/null
+    apply_profile net.example yes net.example=new >/dev/null
+    [[ "$(cat "$SYSCTL_CONF")" == $'# keep\nnet.example.extra = 1\nnet.example=new' ]]
+    [[ "$(cat "$CASE_DIR/live")" == new ]]
+    apply_profile net.example yes >/dev/null
+    [[ "$(cat "$CASE_DIR/live")" == old ]]
+    atomic_write() { [[ "$1" != "$SYSCTL_CONF" ]]; }
+    expect_failure apply_profile net.example yes net.example=bad >/dev/null
+    [[ "$(cat "$CASE_DIR/live")" == old ]]
+    echo 'net.example=before' > "$RUNTIME_DIR/experiment"
+    restore_experiment >/dev/null
+    [[ ! -f "$RUNTIME_DIR/experiment" && "$(cat "$CASE_DIR/live")" == before ]]
+)
+
+test_partial_queue() (
+    get_default_route_interfaces() { printf 'eth0\neth1\n'; }
+    root_queue() { if [[ "$1" == eth0 ]]; then echo 'fq 0:'; else echo 'mq 0:'; fi; }
+    sudo() { fail '不应替换 mq 根队列'; }
+    expect_failure apply_interfaces fq >/dev/null
 )
 
 for test_name in \
@@ -324,6 +482,12 @@ for test_name in \
     test_ipv6_connection_protection \
     test_ipv6_disable_and_restore_own_config \
     test_real_deb_package_metadata \
+    test_offline_menu \
+    test_local_command \
+    test_no_downgrade \
+    test_uninstall_guards \
+    test_profile_rollback \
+    test_partial_queue \
     test_download_filters_and_isolates_packages; do
     "$test_name"
     echo "通过：$test_name"

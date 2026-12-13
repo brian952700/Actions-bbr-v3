@@ -12,22 +12,24 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/Actions-bbr-v3/main/install.sh)
 ```
 
-首次运行后脚本会自动安装联网快捷命令，后续可直接运行：
+首次打开菜单输入 `b`，即可安装本地命令，或把本项目旧版联网快捷命令升级为本地版。已有其他同名命令时会保留原文件。也可将完整脚本下载后执行 `bash install.sh install`。
 
 ```bash
-b
+b          # 离线打开菜单
+b status   # 只读查看状态
+b update   # 联网更新管理脚本
 ```
 
-快捷命令每次都会从 GitHub 拉取最新版脚本执行，不使用本地缓存脚本。
+打开菜单、查询状态和退出不安装依赖，也不改模块策略。更新会先完整下载并检查脚本标记和 Bash 语法，再替换本地版本。语法检查无法验证作者身份，请只使用可信仓库。
 
 脚本会自动识别当前系统架构，从本仓库 GitHub Releases 下载匹配的 BBRv3 内核 `.deb` 包，并提供安装、指定版本安装、状态检查、加速模式切换和卸载功能。安装内核时可选择标准 BBRv3 或 BBRv3 Max 激进吞吐内核。
 
 ## 下载与首次构建
 
-- 一键命令下载并进入交互菜单，选择 `1` 后才安装内核。请使用 root 或具备 sudo 权限的账户。
+- 选择 `1` 或 `2` 后进入内核安装流程。涉及系统修改的操作需要 root 或 sudo，缺少依赖时会先确认再批量安装。
 - [脚本直接下载](https://raw.githubusercontent.com/brian952700/Actions-bbr-v3/main/install.sh)
 - [内核安装包下载](https://github.com/brian952700/Actions-bbr-v3/releases)：按架构选择 `x86_64` 或 `arm64`，`-max` 标签为 Max 版。
-- Fork 不会复制上游 Release。首次使用前，维护者需在 [Actions](https://github.com/brian952700/Actions-bbr-v3/actions/workflows/build.yml) 启用工作流，点击 **Run workflow**，等待四种架构/配置组合发布成功。之后每天北京时间 11:17 检查更新，GitHub 调度可能延迟。
+- Fork 不会复制上游 Release。首次使用前，维护者需在 [Actions](https://github.com/brian952700/Actions-bbr-v3/actions/workflows/build.yml) 启用工作流，点击 **Run workflow**，等待四种架构/配置组合发布成功。工作流计划每天北京时间 11:17 检查更新。GitHub 调度可能延迟，Fork 的工作流也可能被停用，请以 Actions 页面记录为准。
 - 本分支只从 `brian952700/Actions-bbr-v3` 下载脚本和内核，不会回退到上游 Release。新构建内核后缀为 `-brian952700-bbrv3` / `-brian952700-bbrv3-max`。旧版上游内核及其配置不属于本分支的管理范围。
 
 也可下载成功后再执行：
@@ -64,7 +66,7 @@ Alpine 与 CentOS 的支持请求分别跟踪于 [#32](https://github.com/byJoey
 
 ## 菜单功能
 
-运行脚本后会进入交互菜单：
+终端宽度充足时按功能分两列显示，窄窗口自动单列。设置 `NO_COLOR=1` 可关闭颜色。
 
 ```text
 1. 安装或更新 BBR v3 最新版
@@ -78,9 +80,12 @@ Alpine 与 CentOS 的支持请求分别跟踪于 [#32](https://github.com/byJoey
 9. 卸载 BBR 内核
 10. BBR v3 智能带宽优化
 11. 清空网络优化配置
-12. BBR v3 疯批模式（极限测速挑战）
+12. 极限测速（实验）
 13. 禁用 IPv6
 14. 恢复 IPv6
+0. 退出
+b. 安装或更新本地命令
+s. 模块策略（需确认）
 ```
 
 常用流程：
@@ -91,7 +96,7 @@ Alpine 与 CentOS 的支持请求分别跟踪于 [#32](https://github.com/byJoey
 4. 按需选择 `4` 到 `7` 设置队列算法。
 5. 亚太线路机器可选择 `8` 写入 TCP 收发窗口与空闲慢启动调优。
 6. 不确定线路参数时可选择 `10` 自动测速并按带宽档位计算 TCP 缓冲区。
-7. 做自有链路极限测速挑战时可选择 `12` 写入激进冲速率参数。
+7. 选项 `12` 仅供自有链路短时实验，退出后尝试恢复参数。
 8. 需要撤回调优时可选择 `11` 清空脚本写入的网络优化配置。
 
 ## 内核与 BBR 策略
@@ -121,13 +126,13 @@ linux-7.3.y -> patches/bbrv3-linux-7.3.patch
 bash <(curl -fsSL https://raw.githubusercontent.com/brian952700/Actions-bbr-v3/main/install.sh)
 ```
 
-首次运行后也可以直接输入：
+在菜单输入 `b` 安装本地命令后，也可以直接输入：
 
 ```bash
 b
 ```
 
-该命令会联网拉取最新版脚本后运行。
+该命令直接运行本地副本。需要更新管理脚本时执行 `b update`，更新内核仍使用菜单 `1`。
 
 选择：
 
@@ -141,7 +146,7 @@ b
 - 检查架构是否为 `x86_64` 或 `aarch64`。
 - 让用户选择标准 BBRv3 或 BBRv3 Max 激进吞吐内核。
 - 从 GitHub Releases 获取当前架构和内核类型匹配的最新版本。
-- 下载非 debug 的内核 `.deb` 包。
+- 遇到直链超时或 HTTP 错误时切换到 GitHub 资产 API。校验文件大小、SHA-256、包架构、版本及 image/headers 配对。旧发布缺少摘要时需明确确认才能继续。
 - 检查 DKMS、云平台驱动和启动文件，保留原有内核。
 - 安装新内核，验证 initramfs 并更新引导配置。
 - 提示是否重启。
@@ -186,7 +191,7 @@ arm64-7.0.11-max
 
 - `tcp_bbr` 模块版本是否为 `3`。
 - 当前 TCP 拥塞控制算法是否为 `bbr`。
-- Dirty Frag 相关模块黑名单是否写入。
+- 系统默认队列、默认路由出口网卡实际根队列、IPv6 全局开关及本项目模块策略文件。无法读取版本时显示未知。
 
 也可以手动检查：
 
@@ -223,13 +228,13 @@ cat /proc/version
 | 6 | `bbr` | `fq_pie` |
 | 7 | `bbr` | `cake` |
 
-选择后脚本会立即尝试应用配置，并询问是否永久写入：
+选择后会先询问是否持久保存，默认仅临时应用。持久配置文件为
 
 ```text
 /etc/sysctl.d/99-brian952700.conf
 ```
 
-脚本不仅会写入 `net.core.default_qdisc`，还会尝试把当前默认路由出口网卡的 root qdisc 立即替换为所选算法，避免只对新建队列生效、当前网卡实际仍保持旧队列。
+脚本逐个核对默认路由网卡的实际根队列。保留 `mq` 和 `noqueue`，替换可能含自定义参数的队列前单独确认。系统默认值与实际网卡队列可能不同，请用 `b status` 核对。
 
 对于需要模块加载的队列算法，脚本会尝试加载对应 `sch_*` 模块，并在需要时写入：
 
@@ -245,7 +250,7 @@ cat /proc/version
 8. 亚太机器 TCP 调优
 ```
 
-脚本会立即应用并永久写入以下配置：
+确认后会替换已有 TCP 调优档位，并保存以下参数。
 
 ```text
 net.ipv4.tcp_wmem = 4096 16384 12582912
@@ -268,14 +273,13 @@ net.ipv4.tcp_slow_start_after_idle = 0
 10. BBR v3 智能带宽优化
 ```
 
-脚本会优先安装并运行 Ookla 官方 `speedtest 1.2.0`，自动尝试附近测速服务器并获取上传/下载带宽；如果检测到 Python 版 `speedtest-cli`，会先自动移除并安装需要的 Ookla 官方版本。测速失败时会提示手动输入上传带宽。Speedtest 的测速节点延迟会被隐藏，不展示也不参与 RTT 计算，避免把测速节点延迟误当作真实业务线路延迟。
+可直接输入上传带宽，或同意 Ookla 许可与隐私条款后测速。优先复用已有 Ookla CLI，否则在临时目录下载 1.2.0 并校验 SHA-256（[校验值来源](https://github.com/NixOS/nixpkgs/blob/master/pkgs/by-name/oo/ookla-speedtest/package.nix)）。不会删除已有测速软件。失败时可手动输入。
 
 优化逻辑：
 
-- 自动启用 `bbr` 拥塞控制和 `fq` 队列算法。
+- 确认后使用 `bbr` 和 `fq`，询问是否保存。
 - 根据上传带宽和地区模式映射推荐 TCP buffer 档位。
-- RTT 必须由用户手动输入，应填写真实链接延迟，使用 v2rayN 测出来的结果即可；不使用 Speedtest 测出来的 Ping。
-- 用户手动选择亚太、美欧或手动 RTT + buffer 档位，不再按测速 RTT 自动判断。
+- 只需选择亚太或美欧。RTT 仅供选择档位参考，无需填写。
 - 亚太线路使用较保守的 buffer，美欧高延迟线路使用更大 buffer。
 - 按机器内存设置 TCP buffer 上限，避免小内存 VPS 过度放大缓冲区。
 - 同步写入 `net.core.rmem_max` / `net.core.wmem_max` / `tcp_rmem` / `tcp_wmem`。
@@ -287,25 +291,24 @@ net.ipv4.tcp_slow_start_after_idle = 0
 | --- | --- |
 | 亚太线路 | 通常小于 `100ms` |
 | 美欧线路 | 通常 `150-300ms` |
-| 手动 RTT | 按用户输入 RTT，并手动选择亚太或美欧 buffer 档位 |
 
-配置同样写入：
+如选择保存，配置写入
 
 ```text
 /etc/sysctl.d/99-brian952700.conf
 ```
 
-## BBR v3 疯批模式
+## 极限测速（实验）
 
 运行脚本后选择：
 
 ```text
-12. BBR v3 疯批模式（极限测速挑战）
+12. 极限测速（实验）
 ```
 
 该模式只面向自有链路的极限测速挑战，不建议日常使用。目标是尽量压榨单向吞吐和跑满带宽上限，会主动牺牲重传率、延迟抖动、排队延迟、连接稳定性、交互体验和流量公平性。
 
-脚本会强制启用 `bbr` 拥塞控制和 `fq` 队列算法，并立即尝试替换当前默认路由出口网卡的 root qdisc。
+仅在出口网卡已经使用 `fq` 时开放。确认后临时调整参数，在另一终端完成测试后按回车恢复。不会持久化实验配置。
 
 写入参数：
 
@@ -333,7 +336,7 @@ net.ipv4.tcp_ecn = 0
 
 脚本还会把当前默认出口网卡的运行态 `txqueuelen` 拉高到 `100000`，让测速时本机发送队列更激进。该项不是 sysctl 参数，不会写入 `/etc/sysctl.d/99-brian952700.conf`。
 
-其中核心参数应用失败会中止；不同内核可能不支持部分附加参数，脚本会尽量写入，失败的附加项不会阻断整个模式。
+需要所有参数均可读取。失败、正常退出或收到 INT、TERM、HUP 时尝试恢复 sysctl 和发送队列长度。若强制结束或恢复失败，同一次开机内可用选项 `12` 重试恢复 `/run/brian952700-bbr/experiment`。不要同时运行多个调优操作。
 
 ## 清空网络优化配置
 
@@ -367,7 +370,7 @@ net.ipv4.tcp_ecn = 0
 /etc/modules-load.d/brian952700-qdisc.conf
 ```
 
-该功能只清空网络优化配置，不卸载 BBR 内核，也不移除 Dirty Frag 安全缓解规则或 IPv6 开关配置。当前运行态参数可能需要重启后完全恢复为系统默认值。
+清理时优先恢复本次开机记录的原始 sysctl 参数。不会卸载内核或修改模块策略和 IPv6 开关。网卡队列和没有快照的旧参数可能要到重启后恢复。
 
 ## 禁用与恢复 IPv6
 
@@ -385,7 +388,7 @@ net.ipv4.tcp_ecn = 0
 
 ## 安全缓解
 
-脚本启动时会写入 Dirty Frag 风险面收敛规则：
+仅在菜单输入 `s` 并确认后写入以下策略文件。可能影响 IPsec 和 RxRPC 服务，请在操作前确认依赖关系。原有规则会保留。
 
 ```text
 /etc/modprobe.d/99-brian952700-security.conf
@@ -479,7 +482,7 @@ grep -E '^CONFIG_(HYPERV|HYPERV_STORAGE|HYPERV_NET|PCI_HYPERV|SCSI|BLK_DEV_SD|NV
 9. 卸载 BBR 内核
 ```
 
-脚本会卸载由本项目安装的 `brian952700` 内核包，并更新引导配置。卸载后建议重启。
+仅处理匹配项目命名的已安装镜像和头文件。跳过运行中的内核及其头文件，核对发行版内核、initramfs、GRUB 项和 APT 模拟清单，确认后卸载。要卸载当前内核，请先从发行版内核启动。若引导验证失败，请勿直接重启。
 
 ## 反馈
 
