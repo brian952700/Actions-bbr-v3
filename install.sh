@@ -243,80 +243,7 @@ restore_ipv6() {
         printf '%s\n' "${value:-$default_value}" | sudo tee "$switch_file" >/dev/null || return 1
     done
     # 在原有运行态上重载持久规则，不删除管理员的其他配置。
-    sudo sysctl --system --pattern '^net[.]ipv6[.]conf[.].*[.]disable_ipv6
-    sudo rm -f "$IPV6_STATE_FILE" || return 1
-    for switch_file in "$IPV6_PROC_DIR"/*/disable_ipv6; do
-        [[ -f "$switch_file" ]] || continue
-        if [[ "$(cat "$switch_file")" == 1 ]]; then
-            iface="${switch_file%/disable_ipv6}"
-            disabled="$disabled ${iface##*/}"
-        fi
-    done
-    echo -e "已撤回本脚本的 IPv6 禁用，恢复禁用前设置并重新加载系统规则。"
-    [[ -z "$disabled" ]] || echo -e "以下开关仍禁用 IPv6（原有设置或其他持久规则）：$disabled"
-    echo -e "地址和默认路由可能需要网络服务重新配置或重启后恢复。"
-}
-
-debian_version_from_codename() {
-    case "${1:-}" in
-        bookworm) echo "12" ;;
-        trixie) echo "13" ;;
-        forky) echo "14" ;;
-        sid|unstable) echo "999" ;;
-        *) return 1 ;;
-    esac
-}
-
-# 函数：限制旧系统安装 7.x 主线内核，避免启动失败或 kernel panic
-assert_supported_kernel_install_system() {
-    local os_id=""
-    local os_version=""
-    local os_codename=""
-    local os_name=""
-    local min_version=""
-    local distro_name=""
-
-    if [[ ! -r /etc/os-release ]]; then
-        echo -e "无法识别当前系统版本，已拒绝安装 7.x 主线内核。"
-        echo -e "最低支持：Ubuntu 24.04+ / Debian 12+；推荐系统：Ubuntu 24.04+ / Debian 12。"
-        return 1
-    fi
-
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    os_id="${ID:-}"
-    os_version="${VERSION_ID:-}"
-    os_codename="${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}"
-    os_name="${PRETTY_NAME:-${NAME:-未知系统}}"
-
-    case "$os_id" in
-        ubuntu)
-            min_version="24.04"
-            distro_name="Ubuntu"
-            ;;
-        debian)
-            min_version="12"
-            distro_name="Debian"
-            if [[ -z "$os_version" ]]; then
-                os_version="$(debian_version_from_codename "$os_codename" || true)"
-            fi
-            ;;
-        *)
-            echo -e "当前系统为 $os_name，不在 7.x 主线内核安装白名单内。"
-            echo -e "最低支持：Ubuntu 24.04+ / Debian 12+；推荐系统：Ubuntu 24.04+ / Debian 12。旧系统/衍生系统可能因用户态、initramfs 或引导链路过旧导致 kernel panic。"
-            return 1
-            ;;
-    esac
-
-    if [[ -z "$os_version" ]] || ! version_ge "$os_version" "$min_version"; then
-        echo -e "当前系统版本过旧：$os_name。已拒绝安装 7.x 主线内核。"
-        echo -e "最低要求：${distro_name} ${min_version}+。推荐使用 Ubuntu 24.04+ 或 Debian 12+。请先升级系统，再重新运行安装脚本。"
-        echo -e "你仍可使用本脚本的状态检查、网络调优、清空优化或卸载功能。"
-        return 1
-    fi
-}
-
- >/dev/null || {
+    sudo sysctl --system --pattern '^net[.]ipv6[.]conf[.].*[.]disable_ipv6$' >/dev/null || {
         echo 'IPv6 持久规则重载失败，保留原始快照供重试。'
         return 1
     }
@@ -1212,39 +1139,7 @@ install_version() {
         count=$(jq length <<< "$data") || return 1
         tags=$(list_tags "$filter" "$profile" <<< "$data") || return 1
         if [[ "$mode" == 1 ]]; then
-            tag=${tags%%
-            if (( count == 100 )); then page=$((page+1)); continue; fi
-            echo '没有更多匹配的完整版本。'; return 1
-        fi
-        mapfile -t choices <<< "$tags"
-        if [[ "$mode" == 1 ]]; then
-            tag="${choices[0]}"
-            installed=$(get_installed_version "$profile" || :)
-            expected=$(get_expected_installed_version "$tag" "$profile")
-            printf '仓库版本    %s\n已安装      %s\n正在运行    %s\n' "$tag" "${installed:-无}" "$(uname -r)"
-            if [[ -n "$installed" ]] && version_ge "$installed" "$expected"; then
-                echo '已安装此版本或更高版本，不自动降级。'
-                [[ "$(uname -r)" == "$installed" ]] || echo '运行版本不同，请核对启动项和重启状态。'
-                return 0
-            fi
-            break
-        fi
-        print_section "$label"
-        for choice in "${!choices[@]}"; do printf '%3d. %s\n' "$((choice+1))" "${choices[choice]}"; done
-        if (( count == 100 )); then echo '  n. 下一页'; fi
-        read -rp '版本编号（0 返回）：' choice || return 1
-        [[ "$choice" != 0 ]] || { RETURN_MENU=1; return 0; }
-        if [[ "$choice" == n && "$count" == 100 ]]; then page=$((page+1)); continue; fi
-        if [[ ! "$choice" =~ ^[1-9][0-9]{0,2}$ ]] || (( choice > ${#choices[@]} )); then
-            echo '无效编号。'; return 1
-        fi
-        tag="${choices[choice-1]}"
-        break
-    done
-    echo "将安装 $tag。"
-    download_and_install_release "$data" "$tag"
-}
-\n'*}
+            tag=${tags%%$'\n'*}
             if [[ -n "$tag" ]] && { [[ -z "$best" ]] || version_ge "$tag" "$best"; }; then
                 best=$tag
                 best_data=$data
