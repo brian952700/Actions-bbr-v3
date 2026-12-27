@@ -29,7 +29,7 @@ b update   # 联网更新管理脚本
 - 选择 `1` 或 `2` 后进入内核安装流程。涉及系统修改的操作需要 root 或 sudo，缺少依赖时会先确认再批量安装。
 - [脚本直接下载](https://raw.githubusercontent.com/brian952700/Actions-bbr-v3/main/install.sh)
 - [内核安装包下载](https://github.com/brian952700/Actions-bbr-v3/releases)：按架构选择 `x86_64` 或 `arm64`，`-max` 标签为 Max 版。
-- Fork 不会复制上游 Release。首次使用前，维护者需在 [Actions](https://github.com/brian952700/Actions-bbr-v3/actions/workflows/build.yml) 启用工作流，点击 **Run workflow**，等待四种架构/配置组合发布成功。工作流计划每天北京时间 11:17 检查更新。GitHub 调度可能延迟，Fork 的工作流也可能被停用，请以 Actions 页面记录为准。
+- 内核仅手动构建。需要发布新版本时，在 [Actions](https://github.com/brian952700/Actions-bbr-v3/actions/workflows/build.yml) 点击 **Run workflow**，选择 `main` 并确认。工作流会检查最新稳定版，跳过已发布的版本。
 - 本分支只从 `brian952700/Actions-bbr-v3` 下载脚本和内核，不会回退到上游 Release。新构建内核后缀为 `-brian952700-bbrv3` / `-brian952700-bbrv3-max`。旧版上游内核及其配置不属于本分支的管理范围。
 
 也可下载成功后再执行：
